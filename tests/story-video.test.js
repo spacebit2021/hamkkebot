@@ -129,6 +129,11 @@ async function until(fn, ms = 120000) { const t0 = Date.now(); for (;;) { const 
     // 어르신께 보내 확인
     r = await M(`/api/story/s/${st.id}`, { op: 'sendElder' });
     chk('어르신께 텔레그램 영상 전송 + [올려도 돼요] [올리지 말아 주세요]', r.j.ok && videos.length === 1 && +videos[0].to === C1 && videos[0].size > 1000 && videos[0].markup.includes(`st|yok|${st.id}`) && videos[0].caption.includes('유튜브에 올려도 되는지'));
+    push(pm(C1, { text: '📋 내 이야기' })); await sl(150);
+    let mm = lastTo(C1);
+    chk('어르신 📋 내 이야기: "영상을 보고 답해 주실 차례" + [▶ 영상 보기]', mm.text.includes('영상을 보고 답해 주실 차례') && mm.btn.some(row => row[0].callback_data === `st|vw|${st.id}`));
+    push(cb(C1, `st|vw|${st.id}`)); await sl(300);
+    chk('[▶ 영상 보기] → 영상을 다시 보내고 답 버튼도 다시', videos.length === 2 && videos[1].markup.includes(`st|yok|${st.id}`));
     push(cb(C1, `st|yok|${st.id}`)); await sl(150);
     det = (await M(`/api/story/s/${st.id}`)).j;
     chk('어르신 [올려도 돼요] → 동의 기록 + 영상 확인 활동', det.videoFull.elder === 'ok' && det.videoFull.consent.kind === 'elder' && det.acts.some(a => a.type === 'review') && lastTo(C1).text.includes('담당자가 유튜브에 올리고'));

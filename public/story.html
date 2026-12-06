@@ -59,6 +59,8 @@ code{background:var(--side);padding:1px 6px;border-radius:6px;word-break:break-a
       <div class="row"><label>성함<input id="eName" class="field" maxlength="20" placeholder="예: 김순자"></label><label>메모 (담당자만 봄)<input id="eMemo" class="field" maxlength="100" placeholder="예: 화·목 오전 활동"></label><button class="btn" id="eAdd">등록하고 연결 코드 받기</button></div>
       <p class="mute" style="margin:10px 0 0">등록하면 연결 링크가 나와요. 어르신 휴대폰에서 링크를 열고 텔레그램의 <b>시작</b>을 누르면 연결돼요. 링크를 못 열면 봇과의 1:1 대화에 연결 코드(E로 시작하는 10자리)를 그대로 보내도 돼요.</p>
     </div>
+    <h2>모집 링크 (어르신이 직접 등록)</h2>
+    <div class="box" id="join"></div>
     <h2>등록된 어르신</h2>
     <p class="mute">「상황·질문」에서 어르신의 지금 상황(예: 매달 병원 치료, 손주 돌봄)을 적으면 그에 맞춘 질문을 만들어 차례로 드려요. 어르신이 텔레그램에서 「요즘 제 상황 알려주기」로 직접 알려 주실 수도 있어요.</p>
     <table><thead><tr><th>성함</th><th>텔레그램</th><th>지금 상황</th><th>이야기</th><th>메모</th><th></th></tr></thead><tbody id="elders"></tbody></table>
@@ -196,8 +198,17 @@ function renderStories() {
       <td><button class="btn sm ghost" data-open="${s.id}">열기</button></td></tr>`;
   }).join('') : `<tr><td colspan="7" class="mute">${f === 'todo' ? '담당자가 할 일이 없어요.' : '이야기가 없어요.'}</td></tr>`;
 }
+function renderJoin() {
+  const j = S.join;
+  $('#join').innerHTML = j.on ? `<p>모집 링크가 켜져 있어요. 이 링크를 받은 어르신은 텔레그램에서 <b>시작</b>을 누르고 성함만 알려 주시면 바로 시작해요.</p>
+      <div class="row"><code>${esc(j.link || j.code)}</code>${j.link ? `<button class="btn sm ghost" data-copy="${esc(j.link)}">링크 복사</button>` : ''}</div>
+      <div class="row" style="margin-top:8px"><button class="btn sm ghost" data-join="new">새 링크로 바꾸기 (예전 링크는 못 씀)</button><button class="btn sm ghost" data-join="off">끄기</button></div>
+      <p class="mute">링크로 들어온 분은 목록에 "링크로 등록"이라고 보여요. 모르는 분이면 「쉬기」를 눌러 주세요.</p>`
+    : `<p class="mute">어르신을 한 분씩 등록하지 않고, 링크 하나를 단체방·문자로 나눠 드려 직접 등록하게 할 수 있어요.</p><button class="btn sm" data-join="on">모집 링크 켜기</button>`;
+}
 function renderElders() {
-  $('#elders').innerHTML = S.elders.length ? S.elders.map(e => `<tr><td><b>${esc(e.name)}</b>${e.active ? '' : ' <span class="tag bad">쉬는 중</span>'}</td>
+  renderJoin();
+  $('#elders').innerHTML = S.elders.length ? S.elders.map(e => `<tr><td><b>${esc(e.name)}</b>${e.active ? '' : ' <span class="tag bad">쉬는 중</span>'}${e.joined ? ' <span class="tag">링크로 등록</span>' : ''}</td>
     <td>${e.linked ? `<span class="ok">연결됨</span> <span class="mute">${fmt(e.linkedAt)}</span>` : e.code ? `연결 코드 <code>${esc(e.code)}</code>${e.link ? `<br><code>${esc(e.link)}</code> <button class="btn sm ghost" data-copy="${esc(e.link)}">링크 복사</button>` : ''}` : ''}</td>
     <td>${e.situation ? `<span title="${esc(e.situation.text)}">${esc(e.situation.text.slice(0, 30))}${e.situation.text.length > 30 ? '…' : ''}</span><div class="mute">${e.questions ? `맞춤 질문 ${e.questions.list.length}개${e.questions.stale ? ' · <span class="err">상황이 바뀜</span>' : ''}` : '<span class="warn">맞춤 질문 없음</span>'}</div>` : '<span class="mute">-</span>'}</td>
     <td>${e.stories}편</td><td class="mute">${esc(e.memo)}</td>
@@ -295,6 +306,7 @@ document.addEventListener('click', async e => {
   if (t.dataset.tab) { document.querySelectorAll('[role=tab]').forEach(b => b.setAttribute('aria-selected', b === t)); document.querySelectorAll('[data-panel]').forEach(p => p.hidden = p.dataset.panel !== t.dataset.tab); return; }
   if (t.dataset.open) return openStory(t.dataset.open).catch(er => toast(er.message));
   if (t.dataset.sit) return openSituation(t.dataset.sit);
+  if (t.dataset.join) { if (t.dataset.join === 'new' && !confirm('새 링크로 바꿀까요? 예전 링크는 더 이상 쓸 수 없어요.')) return; try { await api('/api/story/join', { op: t.dataset.join }); load(); } catch (er) { toast(er.message); } return; }
   if (t.dataset.copy) { try { await navigator.clipboard.writeText(t.dataset.copy); toast('링크를 복사했어요'); } catch (_) { toast(t.dataset.copy); } return; }
   if (t.dataset.eop) {
     if (t.dataset.eop === 'relink' && !confirm('지금 연결을 끊고 새 연결 코드를 만들까요? 어르신이 새 코드로 다시 연결해야 해요.')) return;

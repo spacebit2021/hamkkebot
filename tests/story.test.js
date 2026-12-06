@@ -42,7 +42,7 @@ global.fetch = async (url, opt = {}) => {
   if (u.endsWith('/getMe')) return ok({ ok: true, result: { username: 'hbbot' } });
   if (u.includes('getUpdates')) return new Promise(res => { const f = () => { if (queue.length) res(ok({ ok: true, result: queue.splice(0) })); else waiter = f; }; f(); });
   if (u.endsWith('/getFile')) { const b = JSON.parse(opt.body); return ok({ ok: true, result: { file_path: b.file_id.startsWith('p') ? `photos/${b.file_id}.jpg` : `voice/${b.file_id}.oga`, file_size: 7 } }); }
-  if (u.endsWith('/sendMessage')) { const b = JSON.parse(opt.body); mid++; sent.push({ to: b.chat_id, text: b.text, btn: b.reply_markup && b.reply_markup.inline_keyboard }); return ok({ ok: true, result: { message_id: mid } }); }
+  if (u.endsWith('/sendMessage')) { const b = JSON.parse(opt.body); mid++; sent.push({ to: b.chat_id, text: b.text, btn: b.reply_markup && b.reply_markup.inline_keyboard, kb: b.reply_markup && b.reply_markup.keyboard }); return ok({ ok: true, result: { message_id: mid } }); }
   return ok({ ok: true, result: {} });
 };
 const push = x => { queue.push(x); if (waiter) { const w = waiter; waiter = null; w(); } };
@@ -80,7 +80,7 @@ const C1 = 5001, C2 = 5002;
   chk('틀린 코드 안내', lastTo(C1).text.includes('연결 코드가 맞지 않아요'));
   push(pm(C1, { text: `/start ${code1}` })); await sl(100);
   let m = lastTo(C1);
-  chk('연결 → 환영 + [이야기 시작] 버튼, 기업방 알림', m.text.includes('김순자님, 반갑습니다') && btn(m, '이야기 시작') && (await U('/api/state')).j.rooms[0].msgs.some(x => x.from === 'story' && x.text.includes('김순자 어르신이 텔레그램과 연결')));
+  chk('연결 → 환영(늘 보이는 메뉴 버튼) + [이야기 시작] 버튼, 기업방 알림', sent.some(x => x.to === C1 && x.text.includes('김순자님, 반갑습니다') && x.kb && x.kb[0][0].text === '🎤 이야기 하기') && btn(m, '이야기 시작') && (await U('/api/state')).j.rooms[0].msgs.some(x => x.from === 'story' && x.text.includes('김순자 어르신이 텔레그램과 연결')));
   push(cb(C1, btn(m, '이야기 시작'))); await sl(80);
   m = lastTo(C1);
   chk('오늘의 질문 (기본 목록 첫 질문) + [다른 질문]', m.text.includes('오늘의 질문') && m.text.includes(STORY.DEFAULT_PROMPTS[0]) && btn(m, '다른 질문'));
@@ -262,6 +262,43 @@ const C1 = 5001, C2 = 5002;
   r = await M(`/api/story/elders/${kim.id}`, { op: 'clearSituation' });
   ke = (await M('/api/story')).j.elders.find(e => e.id === kim.id);
   chk('상황 지우기 → 상황·맞춤 질문 모두 지움', r.j.ok && !ke.situation && !ke.questions);
+  // ===== 어르신이 텔레그램만으로: 메뉴·내 이야기·이번 달 활동·도움말·모집 링크 =====
+  push(pm(C1, { text: '📋 내 이야기' })); await sl(150);
+  m = lastTo(C1);
+  chk('📋 내 이야기 → 이야기 목록과 어르신용 진행 상황', m.text.includes('김순자님의 이야기') && m.text.includes('#1 「동부시장 이야기」') && m.text.includes('영상 만드는 중') && m.text.includes('영상으로 만들지 않음'));
+  push(pm(C1, { text: '📅 이번 달 활동' })); await sl(150);
+  m = lastTo(C1);
+  chk('📅 이번 달 활동 → 활동 종류별 횟수·말씀 시간·활동비(단가가 다 있으면)', m.text.includes('경험 제공') && m.text.includes('사실 확인') && m.text.includes('기록된 활동비') && m.text.includes('원'));
+  push(pm(C1, { text: '❓ 도움말' })); await sl(100);
+  chk('❓ 도움말 (메뉴 버튼 다시 붙임)', lastTo(C1).text.includes('이야기 봇 사용법') && lastTo(C1).kb);
+  push(pm(C1, { text: '/start' })); await sl(100);
+  chk('/start → 도움말', lastTo(C1).text.includes('이야기 봇 사용법'));
+  push(pm(C1, { text: '💬 요즘 제 상황' })); await sl(100);
+  chk('💬 요즘 제 상황 → 말씀이나 글로', lastTo(C1).text.includes('요즘 어떻게 지내시는지'));
+  push(pm(C1, { text: '📋 내 이야기' })); await sl(100);
+  push(pm(C1, { text: '요즘은 동네 복지관에 다녀요' })); await sl(100);
+  chk('기다리는 중에 메뉴를 누르면 기다리던 입력은 그만둠 (상황으로 저장 안 함)', !lastTo(C1).text.includes('이렇게 들었어요'));
+  push(pm(C1, { text: '🎤 이야기 하기' })); await sl(100);
+  chk('🎤 이야기 하기 → 오늘의 질문', lastTo(C1).text.includes('오늘의 질문'));
+  // 모집 링크
+  r = await M('/api/story/join', { op: 'on' });
+  chk('모집 링크 켜기 → t.me 딥링크 (J 코드)', r.j.ok && /^https:\/\/t\.me\/hbbot\?start=J[0-9A-F]{9}$/.test(r.j.link));
+  const jcode = r.j.code, C4 = 5004, C5 = 5005;
+  push(pm(C4, { text: '/start ' + jcode })); await sl(100);
+  chk('링크로 들어오면 성함을 물음', lastTo(C4).text.includes('성함을 알려 주세요'));
+  push(pm(C4, { text: '5' })); await sl(80);
+  chk('이상한 이름은 다시 물음', lastTo(C4).text.includes('2~20자'));
+  push(pm(C4, { text: '박말순' })); await sl(150);
+  sv = (await M('/api/story')).j; const pms = sv.elders.find(e => e.name === '박말순');
+  chk('성함 → 바로 등록·연결(링크로 등록) + 환영·메뉴 + 기업방 알림', pms && pms.linked && pms.joined && sent.some(x => x.to === C4 && x.text.includes('박말순님, 반갑습니다') && x.kb) && (await U('/api/state')).j.rooms[0].msgs.some(x => x.text.includes('새 어르신 박말순님이 모집 링크로')));
+  push(pm(C4, { text: '/start ' + jcode })); await sl(100);
+  chk('이미 연결된 분이 링크를 다시 누르면 안내', lastTo(C4).text.includes('이미 연결돼 있어요'));
+  r = await M('/api/story/join', { op: 'new' });
+  push(pm(C5, { text: '/start ' + jcode })); await sl(100);
+  chk('새 링크로 바꾸면 예전 링크는 못 씀', r.j.code !== jcode && lastTo(C5).text.includes('쓸 수 없어요'));
+  await M('/api/story/join', { op: 'off' });
+  push(pm(C5, { text: '/start ' + r.j.code })); await sl(100);
+  chk('끄면 새 링크도 못 씀', lastTo(C5).text.includes('쓸 수 없어요') && !(await M('/api/story')).j.join.on);
   const us = (await U('/api/usage')).j, em = us.members.find(x => x.kind === 'elder' && x.name === '김순자');
   chk('AI 사용 내역: 어르신(elder)으로 대본 정리 호출·토큰, 받아쓰기도 기록', em && em.calls >= 4 && em.hb >= 4 && us.recent.some(x => x.purpose === '음성 받아쓰기'));
   console.log(FAILS ? `실패 ${FAILS}개` : '모두 통과');
