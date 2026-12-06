@@ -26,6 +26,8 @@ const AI_READY = LLM.ready();
 // 웹 검색: SEARCH_ENGINE을 정하면 브릿지(서버가 검색 → AI 생성이 결과로 답함, 로컬 LLM 가능), 비우면 Claude API web_search
 const SEARCH = require('./search').create();
 const SEARCH_READY = SEARCH.enabled ? SEARCH.ready() : !!ANTHROPIC_API_KEY;
+// 음성 받아쓰기(어르신 이야기 봇) — STT_PROVIDER를 비우면 끔 (담당자가 웹에서 글로 옮김)
+const STT = require('./stt').create(process.env, { onUsage: u => recordUsage(u) });
 const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const COOKIE_SECURE = process.env.COOKIE_SECURE === '1';
@@ -44,6 +46,7 @@ const SCHED = require('./sched');
 const TODO = require('./todo');
 const SEC = require('./security');
 const MARKET = require('./market');
+const STORY = require('./story');
 // 기본 봇 + 기업이 직접 만든 봇(S.customBots). 직접 만든 봇은 승인된 정의(def)가 있을 때만 쓸 수 있음
 const BUILTIN_ROLE = kind => (BOTS.find(b => b.kind === kind) || {}).role || '';
 const COMMON_RULES = `\n\n[함께봇 공통 규칙]\n- 기업 정보와 대화에 있는 사실만 쓰세요. 수치·인증·수상·후기·연락처를 지어내지 말고, 모르면 [확인 필요]로 남기세요.\n- 한국어로 답하세요.`;
@@ -451,6 +454,7 @@ async function runBotInner(room, botId, text, ctx = {}) {
   if (!bot) return;
   const org = orgById(room.orgId);
   if (bot.kind === 'attend') return attendFromRoom(room, org, bot, text, ctx); // AI·토큰을 쓰지 않음
+  if (bot.kind === 'story') return storyFromRoom(room, org, bot, text, ctx); // 방에서는 현황 안내만 (대본 정리는 어르신 1:1 대화에서)
   if (!canUseBot(org, bot.id)) { addMsg(room, { from: 'sys', text: `${bot.name}은(는) 지금 쓸 수 없는 봇이에요 (공개가 중단됐거나 승인 전이에요).` }); return; }
   // 봇 종류·요청에 따라 실행할 일과 토큰 항목을 정함 (직접 만든 봇은 종류별 기본 항목을 따름)
   let costId = bot.custom ? (bot.kind === 'site' ? 'site' : 'custom') : bot.id, run;
@@ -1082,6 +1086,7 @@ async function answerRequest(ex, reqId, accept) {
   return `"${roomLabel(room)}" 요청을 사양했어요.`;
 }
 async function handleCallback(cq) {
+  if (String(cq.data || '').startsWith('st|')) return handleStoryCallback(cq);
   const ex = expertByChat(cq.message && cq.message.chat.id);
   const [kind, id] = String(cq.data || '').split(':');
   let text = '처리할 수 없는 버튼이에요.';
@@ -1290,6 +1295,13 @@ ${BOTS.filter(b => !b.soon).map(b => `/${b.id} 요청내용 — ${b.name}에게 
 
 async function handleTelegram(msg) {
   if (!msg) return;
+  // 어르신 이야기 봇: 연결 코드로 1:1 대화를 묶고, 묶인 어르신의 1:1 대화는 모두 이야기 봇이 받음 (음성·사진 포함)
+  if (msg.chat && msg.chat.type === 'private') {
+    const t = String(msg.text || '').trim(), bm = t.match(/^\/start\s+(E[0-9A-F]{9})$/i) || t.match(/^(E[0-9A-F]{9})$/i);
+    if (bm) return bindElder(msg, bm[1].toUpperCase());
+    const el = elderByChat(msg.chat.id);
+    if (el) return handleElder(el.org, el.elder, msg);
+  }
   if (msg.document) {
     // 전문가가 고친 기업 정보 문서(HTML)를 올린 경우: 1:1 대화 또는 전문가 팀방에서만
     const ex = expertByChat(msg.chat.type === 'private' ? msg.chat.id : msg.from.id);
@@ -2231,6 +2243,8 @@ async function userApi(req, res, p, sess) {
     const x = await askAdmin(org, user, text, b.secret);
     return json(res, 200, { ok: true, id: x.id, n: x.quick, sent: !!x.tgMsgId });
   }
+  // ----- 어르신 이야기 봇 -----
+  if (p === '/api/story' || p === '/api/story.csv' || p.startsWith('/api/story/')) return storyApi(req, res, p, org, user);
   // ----- 출퇴근 -----
   if (p === '/api/att' || p === '/api/att.csv') {
     const qs = new URL(req.url, 'http://x').searchParams, ip = clientIp(req), att = org.att || {};
@@ -2809,7 +2823,7 @@ async function userApi(req, res, p, sess) {
 
 // ---------- 구성원별 AI 사용량 ----------
 // 모든 AI 호출(생성·검색)을 누가(구성원)·어디서(채팅방)·어떤 봇으로 썼는지 기록. 화면용 최근분은 S.usage, 전체는 archive/usage-*.jsonl
-const PURPOSE_NAMES = { generate: '생성', web_search: '웹 검색(Claude)', search_plan: '검색어 정하기', search_answer: '검색 결과로 답하기' };
+const PURPOSE_NAMES = { generate: '생성', web_search: '웹 검색(Claude)', search_plan: '검색어 정하기', search_answer: '검색 결과로 답하기', stt: '음성 받아쓰기' };
 function recordUsage(u) {
   const a = ACT.getStore() || {};
   const e = { id: newId('l'), type: 'llm', at: Date.now(), orgId: a.orgId || null, roomId: a.roomId || null, roomName: a.roomName || '', member: a.member || { k: 'sys', kind: 'system', name: '시스템' }, botId: a.botId || null,
@@ -2957,7 +2971,7 @@ function kbExport(org, format) {
   return JSON.stringify({ format: 'hamkkebot-kb/1', exportedAt: Date.now(), org: orgPublic(org),
     doc: org.doc ? org.doc.versions.map(v => ({ n: v.n, at: v.at, by: v.by, note: v.note, status: v.status, html: v.html })) : [],
     kb: kb.items.map(it => ({ ...kbView(it), history: it.history })),
-    messages: KB.read(org.id, 'msgs'), usage: KB.read(org.id, 'usage'), attendance: KB.read(org.id, 'att') }, null, 1);
+    messages: KB.read(org.id, 'msgs'), usage: KB.read(org.id, 'usage'), attendance: KB.read(org.id, 'att'), stories: KB.read(org.id, 'story') }, null, 1);
 }
 
 // ---------- 출퇴근 봇 ----------
@@ -3023,6 +3037,413 @@ async function handleAttLink(req, res, token) {
   }
   res.writeHead(r.ok ? 200 : 403, CONSENT_HEADERS);
   return res.end(attLinkPage(l, r.msg, r.ok));
+}
+
+// ---------- 어르신 이야기 봇 ----------
+// 어르신은 텔레그램 1:1 대화에서 음성·사진을 보내고, 정리된 대본을 버튼으로 확인한다.
+// 활동(경험 제공·자료 제공·동의 확인·사실 확인·고쳐 말하기)은 영상이 나가든 말든 그대로 기록돼 보상 근거가 된다.
+// 음성·사진 파일은 MEDIA_DIR(기본 data-media/<기업>/<이야기>/)에 저장 — 백업(BACKUP_*)에는 들어가지 않음
+const MEDIA_DIR = process.env.MEDIA_DIR || DATA_FILE.replace(/\.json$/i, '') + '-media';
+const STT_JOBS = new Map(); // storyId → 진행 중인 받아쓰기 Promise (메모리)
+const ensureStory = org => { org.elders = org.elders || []; org.stories = org.stories || []; org.storyActs = org.storyActs || []; org.storySeq = org.storySeq || 0; return org; };
+function elderByChat(chatId) { for (const o of S.orgs) for (const e of o.elders || []) if (e.tgChatId === chatId) return { org: o, elder: e }; return null; }
+const elderCode = () => 'E' + crypto.randomBytes(5).toString('hex').toUpperCase().slice(0, 9);
+const storyRoom = org => S.rooms.find(r => r.orgId === org.id && r.bots.includes('story'));
+const storyById = (org, id) => (org.stories || []).find(s => s.id === id);
+const storyPageUrl = () => `${PUBLIC_URL ? PUBLIC_URL.replace(/\/$/, '') : ''}/story`;
+const elderLink = code => tgUsername ? `https://t.me/${tgUsername}?start=${code}` : null;
+function storyNote(org, text) {
+  const room = storyRoom(org);
+  if (room) { addMsg(room, { from: 'story', text }); if (room.tgChatId) tgSend(room.tgChatId, `[어르신 이야기 봇]\n${text}`); }
+  emit('story', {}, org.id);
+}
+function storyLog(org, st, by, what) {
+  st.history = st.history || []; st.history.push({ at: Date.now(), by, what });
+  if (st.history.length > 100) st.history.splice(0, st.history.length - 100);
+  KB.append(org.id, 'story', { at: Date.now(), storyId: st.id, n: st.n, elderId: st.elderId, by, what, status: st.status });
+}
+function storyAct(org, elder, st, type, extra) {
+  const r = STORY.logAct(org, elder, st, type, extra);
+  KB.append(org.id, 'story', { at: Date.now(), op: 'act', added: r.added, ...r.act });
+  return r;
+}
+async function elderSay(elder, text, buttons) {
+  if (!elder.tgChatId) return null;
+  const j = await tg('sendMessage', { chat_id: elder.tgChatId, text, ...(buttons ? { reply_markup: { inline_keyboard: buttons } } : {}) });
+  return j && j.ok ? j.result.message_id : null;
+}
+const B = (text, act, id) => ({ text, callback_data: `st|${act}|${id || '-'}` });
+// 텔레그램 파일을 바이트로 내려받기 (음성·사진)
+async function tgDownloadBin(fileId, maxBytes) {
+  const j = await tg('getFile', { file_id: fileId });
+  if (!j || !j.ok || !j.result.file_path) return { error: '파일을 받지 못했어요. 한 번 더 보내 주세요.' };
+  if (j.result.file_size > maxBytes) return { error: '파일이 너무 커요.' };
+  try {
+    const r = await fetch(`https://api.telegram.org/file/bot${TG_TOKEN}/${j.result.file_path}`);
+    if (!r.ok) return { error: '파일을 받지 못했어요. 한 번 더 보내 주세요.' };
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length > maxBytes) return { error: '파일이 너무 커요.' };
+    return { buf, path: j.result.file_path };
+  } catch (e) { return { error: '파일을 받지 못했어요. 한 번 더 보내 주세요.' }; }
+}
+function saveMedia(org, st, kind, buf, ext) {
+  const dir = path.join(MEDIA_DIR, org.id, st.id);
+  fs.mkdirSync(dir, { recursive: true });
+  const name = `${kind}-${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}.${ext}`;
+  fs.writeFileSync(path.join(dir, name), buf);
+  return name;
+}
+function newStory(org, elder) {
+  ensureStory(org);
+  const st = { id: newId('y'), n: ++org.storySeq, elderId: elder.id, elderName: elder.name, at: Date.now(), prompt: elder.prompt || '', status: 'voice', audio: [], photos: [], people: null, transcript: '', fixes: [], draft: null, drafts: 0, history: [] };
+  org.stories.push(st); elder.cur = st.id; elder.prompt = '';
+  storyLog(org, st, elder.name, '이야기 시작');
+  return st;
+}
+const audioText = st => st.audio.map(a => a.text).filter(Boolean).join('\n');
+// 받아쓰기: 음성 조각마다 따로 하고, 이어 붙임. 이야기마다 순서대로 처리
+function queueStt(org, elder, st, a, buf, ext) {
+  const prev = STT_JOBS.get(st.id) || Promise.resolve();
+  const job = prev.then(() => ACT.run({ orgId: org.id, roomId: null, roomName: '어르신 1:1', botId: 'story', member: { k: 'e:' + elder.id, kind: 'elder', name: elder.name } }, async () => {
+    const r = await STT.transcribe(buf, `voice.${ext}`, ext === 'mp3' ? 'audio/mpeg' : ext === 'm4a' ? 'audio/mp4' : 'audio/ogg');
+    if (r.text) { a.text = r.text; if (st.status !== 'needText' || !st.transcript) st.transcript = audioText(st); }
+    else { a.sttError = r.error === 'off' ? '받아쓰기 꺼짐' : r.error; st.sttError = a.sttError; }
+    save();
+  }));
+  STT_JOBS.set(st.id, job);
+  job.finally(() => { if (STT_JOBS.get(st.id) === job) STT_JOBS.delete(st.id); });
+  return job;
+}
+
+async function bindElder(msg, code) {
+  for (const o of S.orgs) for (const e of o.elders || []) {
+    if (e.code !== code) continue;
+    if (e.active === false) return tgSend(msg.chat.id, '지금은 이 연결 코드를 쓸 수 없어요. 담당자에게 문의해 주세요.');
+    for (const o2 of S.orgs) for (const e2 of o2.elders || []) if (e2 !== e && e2.tgChatId === msg.chat.id) e2.tgChatId = null;
+    Object.assign(e, { tgChatId: msg.chat.id, tgUid: msg.from && msg.from.id, linkedAt: Date.now(), code: null });
+    save();
+    storyNote(o, `${e.name} 어르신이 텔레그램과 연결됐어요.`);
+    return elderSay(e, `${e.name}님, 반갑습니다. ${o.name}의 이야기 봇이에요.\n\n이야기를 들려주시면 영상으로 만들어 드려요.\n들려주신 활동은 영상이 나가는 것과 상관없이 기록돼요.\n\n아래 [이야기 시작]을 눌러 주세요.`, [[B('이야기 시작', 'go')]]);
+  }
+  return tgSend(msg.chat.id, '연결 코드가 맞지 않아요. 담당자에게 받은 코드를 다시 확인해 주세요.');
+}
+
+async function askQuestion(org, elder) {
+  elder.prompt = STORY.nextPrompt(org, elder); save();
+  return elderSay(elder, `오늘의 질문\n「${elder.prompt}」\n\n화면 아래 마이크(🎤) 버튼을 누른 채로 1~3분 말씀해 주세요. 다 말씀하시면 손을 떼세요.\n사진을 먼저 보내셔도 돼요.`, [[B('다른 질문', 'q')]]);
+}
+
+async function handleElder(org, elder, msg) {
+  ensureStory(org);
+  if (elder.active === false) return tgSend(msg.chat.id, '지금은 이야기 봇을 쓸 수 없어요. 담당자에게 문의해 주세요.');
+  let st = elder.cur && storyById(org, elder.cur);
+  if (st && !STORY.OPEN.has(st.status)) { elder.cur = null; st = null; }
+  const text = String(msg.text || msg.caption || '').trim();
+  if (/^\/(stop|cancel)\b|^그만(할게요|하기|해요)?$/.test(text)) {
+    if (st) { st.status = 'dropped'; storyLog(org, st, elder.name, '어르신이 그만둠'); elder.cur = null; save(); emit('story', {}, org.id); }
+    return elderSay(elder, '알겠습니다. 다음에 또 이야기 들려주세요.', [[B('이야기 시작', 'go')]]);
+  }
+  const voice = msg.voice || msg.audio;
+  const photo = msg.photo && msg.photo.length ? msg.photo[msg.photo.length - 1] : (msg.document && /^image\/(jpeg|png|webp)$/.test(msg.document.mime_type || '') ? msg.document : null);
+  if (voice) return elderVoice(org, elder, st, voice);
+  if (photo) return elderPhoto(org, elder, st, photo, msg.document ? (msg.document.mime_type || '').split('/')[1] : 'jpg');
+  if (st && st.status === 'fixing' && text && !text.startsWith('/')) return elderFix(org, elder, st, text, 'text');
+  // 글로 쓴 이야기도 받음 (20자 이상)
+  if ((!st || st.status === 'voice') && text.length >= 20 && !text.startsWith('/')) {
+    st = st || newStory(org, elder);
+    st.typed = (st.typed ? st.typed + '\n' : '') + text.slice(0, 4000);
+    st.transcript = [audioText(st), st.typed].filter(Boolean).join('\n');
+    st.status = 'photos'; storyAct(org, elder, st, 'voice', { note: '글로 보냄' }); save(); emit('story', {}, org.id);
+    return elderSay(elder, '이야기 잘 읽었어요. 고맙습니다.\n\n이야기와 함께 쓸 사진이 있으면 1~3장 보내 주세요.', [[B('사진 없어요', 'done', st.id)]]);
+  }
+  return elderGuide(org, elder, st);
+}
+function elderGuide(org, elder, st) {
+  if (!st) return elder.prompt ? elderSay(elder, `「${elder.prompt}」\n\n마이크(🎤) 버튼을 누른 채로 말씀해 주세요.`, [[B('다른 질문', 'q')]]) : askQuestion(org, elder);
+  if (st.status === 'voice') return elderSay(elder, '사진 잘 받았어요. 이제 마이크(🎤) 버튼을 누른 채로 이야기를 들려주세요.');
+  if (st.status === 'photos') return elderSay(elder, '사진이 있으면 보내 주세요. 없으면 아래 버튼을 눌러 주세요.', [[B(st.photos.length ? '다 보냈어요' : '사진 없어요', 'done', st.id)]]);
+  if (st.status === 'people') return askPeople(elder, st);
+  if (st.status === 'drafting') return elderSay(elder, '말씀을 정리하고 있어요. 조금만 기다려 주세요.');
+  if (st.status === 'confirm') return sendConfirm(elder, st);
+  if (st.status === 'fixing') return elderSay(elder, '틀린 부분을 마이크(🎤)로 말씀하시거나 글로 적어 보내 주세요.');
+}
+
+async function elderVoice(org, elder, st, v) {
+  const dur = +v.duration || 0;
+  if (dur && dur < STORY.MIN_VOICE_SEC) return elderSay(elder, '너무 짧게 녹음됐어요. 마이크(🎤) 버튼을 누른 채로 말씀하시고, 다 말씀하신 뒤에 손을 떼 주세요.');
+  if (st && (st.status === 'confirm' || st.status === 'fixing')) return elderFixVoice(org, elder, st, v);
+  if (st && (st.status === 'people' || st.status === 'drafting')) return elderGuide(org, elder, st);
+  if (st && st.audio.length >= STORY.MAX_AUDIO) return elderSay(elder, '이번 이야기는 충분히 들었어요. 사진이 있으면 보내 주시고, 없으면 아래 버튼을 눌러 주세요.', [[B(st.photos.length ? '다 보냈어요' : '사진 없어요', 'done', st.id)]]);
+  const d = await tgDownloadBin(v.file_id, 20 * 1024 * 1024);
+  if (d.error) return elderSay(elder, d.error);
+  st = st || newStory(org, elder);
+  const ext = /\.(mp3|m4a|ogg|oga|wav)$/i.test(d.path || '') ? d.path.split('.').pop().toLowerCase() : 'oga';
+  const a = { file: saveMedia(org, st, 'v', d.buf, ext), dur, at: Date.now() };
+  st.audio.push(a);
+  const first = st.status === 'voice';
+  storyAct(org, elder, st, 'voice', { min: dur / 60 });
+  if (first) st.status = 'photos';
+  storyLog(org, st, elder.name, `음성 ${Math.round(dur)}초`);
+  save(); emit('story', {}, org.id);
+  queueStt(org, elder, st, a, d.buf, ext);
+  if (!first) return elderSay(elder, '이어서 말씀하신 것도 잘 들었어요.', [[B(st.photos.length ? '다 보냈어요' : '사진 없어요', 'done', st.id)]]);
+  return st.photos.length
+    ? elderSay(elder, `잘 들었습니다. 고맙습니다.\n사진 ${st.photos.length}장도 받았어요. 더 보낼 사진이 있으면 보내 주시고, 없으면 아래 버튼을 눌러 주세요.`, [[B('다 보냈어요', 'done', st.id)]])
+    : elderSay(elder, '잘 들었습니다. 고맙습니다.\n\n이야기와 함께 쓸 사진이 있으면 1~3장 보내 주세요.', [[B('사진 없어요', 'done', st.id)]]);
+}
+
+async function elderPhoto(org, elder, st, ph, ext) {
+  if (st && !['voice', 'photos'].includes(st.status)) return elderSay(elder, '지금은 사진을 받을 수 없어요. 이 이야기를 마친 뒤 다음 이야기에서 보내 주세요.');
+  if (st && st.photos.length >= STORY.MAX_PHOTOS) return elderSay(elder, `사진은 ${STORY.MAX_PHOTOS}장까지 받아요.`);
+  const d = await tgDownloadBin(ph.file_id, 10 * 1024 * 1024);
+  if (d.error) return elderSay(elder, d.error);
+  st = st || (elder.cur && storyById(org, elder.cur)) || newStory(org, elder); // 여러 장을 한꺼번에 보내도 한 이야기로
+  if (st.photos.length >= STORY.MAX_PHOTOS) return;
+  st.photos.push({ file: saveMedia(org, st, 'p', d.buf, ext === 'png' || ext === 'webp' ? ext : 'jpg'), at: Date.now() });
+  storyAct(org, elder, st, 'photo', { count: 1 });
+  storyLog(org, st, elder.name, `사진 ${st.photos.length}장째`);
+  save(); emit('story', {}, org.id);
+  if (st.status === 'voice') return elderSay(elder, `사진 ${st.photos.length}장 받았어요. 이제 이 사진에 얽힌 이야기를 마이크(🎤) 버튼을 누른 채로 들려주세요.`);
+  if (st.photos.length >= STORY.MAX_PHOTOS) return finishPhotos(org, elder, st);
+  return elderSay(elder, `사진 ${st.photos.length}장 받았어요.`, [[B('다 보냈어요', 'done', st.id)]]);
+}
+
+function askPeople(elder, st) {
+  return elderSay(elder, '사진에 다른 분 얼굴이 나오나요?\n영상에 나가도 되는지 그분께 허락을 받으셨는지도 알려 주세요.', [[B('아니요, 다른 사람 없어요', 'pn', st.id)], [B('네, 허락받았어요', 'po', st.id)], [B('네, 허락은 못 받았어요', 'px', st.id)]]);
+}
+async function finishPhotos(org, elder, st) {
+  if (st.photos.length) { st.status = 'people'; save(); return askPeople(elder, st); }
+  return startDraft(org, elder, st);
+}
+
+function sendConfirm(elder, st) {
+  const d = st.draft;
+  return elderSay(elder, `이렇게 정리했어요.\n\n「${d.title}」\n${d.summary.map(x => '· ' + x).join('\n')}\n\n말씀하신 내용과 맞나요?`,
+    [[B('맞아요', 'ok', st.id)], [B('고칠 게 있어요', 'fix', st.id)], [B('대본 전체 보기', 'full', st.id)]]);
+}
+
+// 대본 정리 (AI). 토큰은 기업 지갑에서 — 기업방이 없어도 기록은 어르신 1:1로 남음
+async function doDraft(org, elder, st, by) {
+  const room = storyRoom(org);
+  return ACT.run({ orgId: org.id, roomId: room ? room.id : null, roomName: room ? room.name : '어르신 1:1', botId: 'story', member: { k: 'e:' + elder.id, kind: 'elder', name: elder.name } }, async () => {
+    if (!AI_READY) return { error: '서버에 AI 연결이 설정되지 않았어요.', code: 'ai' };
+    const cost = costOf('story');
+    if (!reserveTokens(org, cost)) return { error: `토큰 잔액이 부족해요 (필요 ${cost}, 잔액 ${org.wallet}).`, code: 'balance' };
+    const r = await callClaude(STORY.ROLE, STORY.draftInput(st), 4000);
+    const d = !r.error && !r.cut && STORY.parseDraft(r.text);
+    if (!d) { refundTokens(org, cost); return { error: r.error || '대본을 정리하지 못했어요.', code: 'ai' }; }
+    chargeRecord(org, cost, { botId: 'story', botName: '어르신 이야기 봇 대본 정리', roomId: room ? room.id : null, roomName: room ? room.name : '어르신 1:1' });
+    st.draft = { ...d, at: Date.now(), n: ++st.drafts };
+    storyLog(org, st, by, `대본 v${st.draft.n} 정리${cost ? ` (${cost}토큰)` : ''}`);
+    return { ok: true };
+  });
+}
+async function startDraft(org, elder, st, by = '이야기 봇') {
+  st.status = 'drafting'; save(); emit('story', {}, org.id);
+  if (STT_JOBS.has(st.id)) { elderSay(elder, '말씀을 정리하고 있어요. 1~2분쯤 걸려요.'); await STT_JOBS.get(st.id); }
+  else if (!st.draft) elderSay(elder, '말씀을 정리하고 있어요. 1~2분쯤 걸려요.');
+  if (!st.transcript) {
+    st.status = 'needText'; storyLog(org, st, by, STT.ready() ? `받아쓰기 실패: ${st.sttError || '알 수 없음'}` : '받아쓰기 꺼짐 → 담당자가 글로 옮김');
+    save();
+    storyNote(org, `${elder.name} 어르신의 이야기 #${st.n}: 말씀을 글로 옮겨 주세요 (받아쓰기 ${STT.ready() ? '실패' : '꺼짐'}). 「어르신 이야기」 화면에서 할 수 있어요.`);
+    return elderSay(elder, '말씀을 글로 옮기는 데 시간이 조금 걸려요. 담당자가 정리한 뒤 확인을 부탁드릴게요. 고맙습니다.');
+  }
+  const r = await doDraft(org, elder, st, by);
+  if (!r.ok) {
+    st.status = 'hold'; st.holdReason = r.error; storyLog(org, st, by, `멈춤: ${r.error}`); save();
+    storyNote(org, `${elder.name} 어르신의 이야기 #${st.n}을 정리하지 못했어요: ${r.error} 「어르신 이야기」 화면에서 다시 정리할 수 있어요.`);
+    return elderSay(elder, '정리하는 데 문제가 생겨 담당자가 살펴볼게요. 확인되면 다시 알려 드릴게요.');
+  }
+  st.status = 'confirm'; st.holdReason = null; save(); emit('story', {}, org.id);
+  return sendConfirm(elder, st);
+}
+
+async function elderFix(org, elder, st, text, via) {
+  st.fixes.push({ at: Date.now(), text: text.slice(0, 2000), via });
+  storyAct(org, elder, st, 'fix', { note: via === 'voice' ? '음성' : '글' });
+  storyLog(org, st, elder.name, `고칠 내용 (${via === 'voice' ? '음성' : '글'})`);
+  if (st.fixes.length > STORY.MAX_FIXES) {
+    st.status = 'review'; st.needsHelp = true; elder.cur = null; save();
+    storyNote(org, `${elder.name} 어르신의 이야기 #${st.n}: ${STORY.MAX_FIXES}번 넘게 고쳤어요. 담당자가 직접 연락해 함께 확인해 주세요.`);
+    return elderSay(elder, '여러 번 알려 주셔서 고맙습니다. 담당자가 직접 연락드려 함께 고칠게요.');
+  }
+  return startDraft(org, elder, st, elder.name);
+}
+async function elderFixVoice(org, elder, st, v) {
+  const d = await tgDownloadBin(v.file_id, 20 * 1024 * 1024);
+  if (d.error) return elderSay(elder, d.error);
+  const file = saveMedia(org, st, 'f', d.buf, 'oga');
+  st.fixAudio = st.fixAudio || []; st.fixAudio.push({ file, dur: +v.duration || 0, at: Date.now() });
+  const r = await ACT.run({ orgId: org.id, botId: 'story', member: { k: 'e:' + elder.id, kind: 'elder', name: elder.name } }, () => STT.transcribe(d.buf, 'fix.oga', 'audio/ogg'));
+  if (r.text) return elderFix(org, elder, st, r.text, 'voice');
+  // 받아쓰기를 못 하면 담당자가 듣고 고침
+  storyAct(org, elder, st, 'fix', { note: '음성 (받아쓰기 안 됨)' });
+  st.status = 'review'; st.needsHelp = true; elder.cur = null; storyLog(org, st, elder.name, '고칠 내용 (음성, 받아쓰기 안 됨)'); save();
+  storyNote(org, `${elder.name} 어르신이 이야기 #${st.n}에서 고칠 내용을 음성으로 보냈어요. 「어르신 이야기」 화면에서 듣고 고쳐 주세요.`);
+  return elderSay(elder, '고칠 내용 잘 들었어요. 담당자가 듣고 고친 뒤 영상으로 만들게요. 고맙습니다.');
+}
+
+async function handleStoryCallback(cq) {
+  const [, act, id] = String(cq.data).split('|');
+  const chatId = cq.message && cq.message.chat.id, el = elderByChat(chatId);
+  await tg('answerCallbackQuery', { callback_query_id: cq.id });
+  if (!el || el.elder.active === false) return chatId && tgSend(chatId, '지금은 이야기 봇을 쓸 수 없어요. 담당자에게 문의해 주세요.');
+  const { org, elder } = el;
+  ensureStory(org);
+  const clear = () => cq.message && tg('editMessageReplyMarkup', { chat_id: chatId, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [] } });
+  if (act === 'go' || act === 'q') {
+    const cur = elder.cur && storyById(org, elder.cur);
+    if (cur && STORY.OPEN.has(cur.status) && cur.status !== 'voice') return elderGuide(org, elder, cur);
+    clear(); return askQuestion(org, elder);
+  }
+  const st = storyById(org, id);
+  if (!st || st.elderId !== elder.id) { clear(); return elderSay(elder, '이미 지난 이야기예요.'); }
+  if (act === 'full') return st.draft ? elderSay(elder, `「${st.draft.title}」\n\n${st.draft.script}`, st.status === 'confirm' ? [[B('맞아요', 'ok', st.id)], [B('고칠 게 있어요', 'fix', st.id)]] : null) : null;
+  if (act === 'done') {
+    if (st.status !== 'photos') return elderGuide(org, elder, st);
+    clear(); return finishPhotos(org, elder, st);
+  }
+  if (act === 'pn' || act === 'po' || act === 'px') {
+    if (st.status !== 'people') return elderGuide(org, elder, st);
+    clear();
+    st.people = act === 'pn' ? 'none' : act === 'po' ? 'ok' : 'no';
+    storyAct(org, elder, st, 'consent', { note: { none: '다른 사람 없음', ok: '허락받음', no: '허락 못 받음' }[st.people] });
+    storyLog(org, st, elder.name, `사진 속 사람: ${{ none: '없음', ok: '허락받음', no: '허락 못 받음 → 담당자가 가리거나 빼야 함' }[st.people]}`);
+    if (st.people === 'no') elderSay(elder, '알려 주셔서 고맙습니다. 그분 얼굴은 영상에서 가리거나 사진을 빼고 만들게요.');
+    return startDraft(org, elder, st);
+  }
+  if (act === 'ok' || act === 'fix') {
+    if (st.status !== 'confirm') { clear(); return elderSay(elder, '이미 확인한 이야기예요.'); }
+    clear();
+    if (act === 'fix') { st.status = 'fixing'; elder.cur = st.id; save(); return elderSay(elder, '어느 부분이 틀렸는지 마이크(🎤)로 말씀하시거나 글로 적어 보내 주세요.\n예: "시장 이름은 중앙시장이 아니라 동부시장이에요"'); }
+    st.status = 'review'; st.confirmedAt = Date.now(); if (elder.cur === st.id) elder.cur = null;
+    storyAct(org, elder, st, 'confirm', { note: `대본 v${st.draft.n}` });
+    storyLog(org, st, elder.name, `대본 v${st.draft.n} 확인·승인`);
+    save();
+    const facts = STORY.newFacts(st), checks = (st.draft.checks || []).length;
+    storyNote(org, `${elder.name} 어르신이 이야기 #${st.n} 「${st.draft.title}」 대본을 확인했어요. 담당자 확인을 기다려요.${facts.length ? ` (받아쓰기에 없는 숫자 ${facts.join(', ')} — 확인 필요)` : ''}${checks ? ` (확인할 것 ${checks}개)` : ''}${st.people === 'no' ? ' (사진 속 사람 허락 못 받음)' : ''}`);
+    return elderSay(elder, '확인해 주셔서 고맙습니다. 담당자가 살펴본 뒤 영상으로 만들어요.\n\n다음 이야기도 기다릴게요.', [[B('다음 이야기 하기', 'go')]]);
+  }
+}
+
+// 기업방에서 /story 또는 봇을 부르면: 현황과 화면 안내만 (토큰 안 씀)
+async function storyFromRoom(room, org, bot, text, ctx) {
+  ensureStory(org);
+  const c = s => org.stories.filter(x => x.status === s).length;
+  const t = `어르신 ${org.elders.filter(e => e.active !== false).length}분 등록 (텔레그램 연결 ${org.elders.filter(e => e.tgChatId && e.active !== false).length}분)\n` +
+    `담당자 확인 필요 ${c('review')}편 · 받아쓰기 필요 ${c('needText')}편 · 멈춤 ${c('hold')}편 · 어르신과 진행 중 ${org.stories.filter(x => STORY.OPEN.has(x.status)).length}편\n` +
+    `어르신 등록·이야기 확인·활동 기록은 「어르신 이야기」 화면에서 해요: ${storyPageUrl()}`;
+  addMsg(room, { from: bot.id, text: t });
+  if (room.tgChatId && ctx.source === 'telegram') tgSend(room.tgChatId, `[${bot.name}]\n${t}`);
+}
+
+// ----- 웹 화면 API (/api/story…) -----
+function storyView(org, st, full) {
+  const v = { id: st.id, n: st.n, elderId: st.elderId, elderName: st.elderName, at: st.at, prompt: st.prompt, status: st.status, statusName: STORY.STATUS_NAME[st.status] || st.status,
+    title: st.draft ? st.draft.title : '', photos: st.photos.length, audio: st.audio.length, audioSec: Math.round(st.audio.reduce((s, a) => s + (a.dur || 0), 0)),
+    people: st.people, needsHelp: !!st.needsHelp, holdReason: st.holdReason || null, facts: st.draft ? STORY.newFacts(st) : [], checks: st.draft ? st.draft.checks.length : 0, fixes: st.fixes.length, confirmedAt: st.confirmedAt || null, review: st.review || null };
+  if (!full) return v;
+  const mu = (k, i) => `/api/story/media/${st.id}/${k}/${i}`;
+  return { ...v, transcript: st.transcript, typed: st.typed || '', sttError: st.sttError || null, draft: st.draft, fixList: st.fixes,
+    audioList: st.audio.map((a, i) => ({ url: mu('v', i), dur: a.dur, text: a.text || '', sttError: a.sttError || null })),
+    fixAudioList: (st.fixAudio || []).map((a, i) => ({ url: mu('f', i), dur: a.dur })),
+    photoList: st.photos.map((p, i) => ({ url: mu('p', i) })), history: st.history || [],
+    acts: (org.storyActs || []).filter(a => a.storyId === st.id) };
+}
+async function storyApi(req, res, p, org, user) {
+  ensureStory(org);
+  const qs = new URL(req.url, 'http://x').searchParams;
+  const month = /^\d{4}-\d{2}$/.test(qs.get('month') || '') ? qs.get('month') : STORY.monthOf(Date.now());
+  if (p === '/api/story' && req.method === 'GET') {
+    return json(res, 200, {
+      me: { name: user.name, owner: isOwner(user) }, org: org.name, wallet: org.wallet, cost: costOf('story'),
+      ready: { telegram: !!tgUsername, stt: STT.ready(), ai: AI_READY }, roomHasBot: !!storyRoom(org),
+      elders: org.elders.map(e => ({ id: e.id, name: e.name, memo: e.memo || '', active: e.active !== false, linked: !!e.tgChatId, linkedAt: e.linkedAt || null, code: e.tgChatId ? null : e.code, link: e.tgChatId || !e.code ? null : elderLink(e.code), createdAt: e.createdAt, stories: org.stories.filter(s => s.elderId === e.id).length })),
+      stories: org.stories.slice().reverse().slice(0, 300).map(s => storyView(org, s)),
+      prompts: org.storyPrompts || [], defaultPrompts: STORY.DEFAULT_PROMPTS, rates: org.storyRates || {}, actTypes: STORY.ACT_TYPES,
+      report: STORY.monthReport(org, month), month,
+    });
+  }
+  if (p === '/api/story.csv') {
+    res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'cache-control': 'no-store', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`${org.name}_어르신활동_${month}.csv`)}` });
+    return res.end(STORY.csv(org, month));
+  }
+  if (p === '/api/story/elders' && req.method === 'POST') {
+    const b = await body(req), name = str(b.name, 20);
+    if (!name) return BAD(res, '어르신 성함을 적어 주세요');
+    if (org.elders.length >= 300) return BAD(res, '어르신은 300분까지 등록할 수 있어요');
+    const e = { id: newId('el'), name, memo: str(b.memo, 100), code: elderCode(), tgChatId: null, active: true, createdAt: Date.now(), createdBy: user.name, qn: 0 };
+    org.elders.push(e); save(); emit('story', {}, org.id);
+    KB.append(org.id, 'story', { at: Date.now(), op: 'elder', elderId: e.id, name, by: user.name });
+    return json(res, 200, { ok: true, id: e.id, code: e.code, link: elderLink(e.code) });
+  }
+  let m = p.match(/^\/api\/story\/elders\/([a-z0-9]+)$/);
+  if (m && req.method === 'POST') {
+    const e = org.elders.find(x => x.id === m[1]); if (!e) return BAD(res, '없는 어르신이에요', 404);
+    const b = await body(req);
+    if (b.op === 'relink') { e.tgChatId = null; e.tgUid = null; e.code = elderCode(); e.cur = null; }
+    else if (b.op === 'off') e.active = false;
+    else if (b.op === 'on') e.active = true;
+    else if (b.op === 'edit') { const n = str(b.name, 20); if (!n) return BAD(res, '성함을 적어 주세요'); e.name = n; e.memo = str(b.memo, 100); }
+    else return BAD(res, '알 수 없는 요청이에요');
+    KB.append(org.id, 'story', { at: Date.now(), op: 'elder-' + b.op, elderId: e.id, by: user.name });
+    save(); emit('story', {}, org.id);
+    return json(res, 200, { ok: true, code: e.tgChatId ? null : e.code, link: e.tgChatId ? null : elderLink(e.code) });
+  }
+  if (p === '/api/story/settings' && req.method === 'POST') { // 단가·질문 목록은 기업 대표만
+    if (!isOwner(user)) return BAD(res, '활동 단가와 질문 목록은 기업 대표 계정만 정할 수 있어요', 403);
+    const b = await body(req);
+    if (b.rates !== undefined) { const r = STORY.cleanRates(b.rates); if (r.errors.length) return BAD(res, r.errors.join(' / ')); org.storyRates = r.rates; }
+    if (b.prompts !== undefined) org.storyPrompts = STORY.parsePrompts(b.prompts);
+    KB.append(org.id, 'story', { at: Date.now(), op: 'settings', by: user.name, rates: org.storyRates, prompts: org.storyPrompts });
+    save(); emit('story', {}, org.id);
+    return json(res, 200, { ok: true, rates: org.storyRates || {}, prompts: org.storyPrompts || [] });
+  }
+  m = p.match(/^\/api\/story\/media\/([a-z0-9]+)\/([vpf])\/(\d+)$/);
+  if (m) {
+    const st = storyById(org, m[1]); const list = st && (m[2] === 'v' ? st.audio : m[2] === 'p' ? st.photos : st.fixAudio || []);
+    const it = list && list[+m[3]]; if (!it) return BAD(res, '없는 파일이에요', 404);
+    const fp = path.join(MEDIA_DIR, org.id, st.id, path.basename(it.file));
+    const ext = path.extname(fp).slice(1).toLowerCase(), type = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav' }[ext] || 'audio/ogg';
+    return fs.readFile(fp, (err, data) => { if (err) return BAD(res, '파일이 서버에 없어요', 404); res.writeHead(200, { 'content-type': type, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' }); res.end(data); });
+  }
+  m = p.match(/^\/api\/story\/s\/([a-z0-9]+)$/);
+  if (m) {
+    const st = storyById(org, m[1]); if (!st) return BAD(res, '없는 이야기예요', 404);
+    if (req.method === 'GET') return json(res, 200, storyView(org, st, true));
+    const b = await body(req), elder = org.elders.find(e => e.id === st.elderId) || { id: st.elderId, name: st.elderName };
+    const note = str(b.note, 300);
+    if (b.op === 'transcript') { // 담당자가 듣고 글로 옮기거나 고침 → 받아쓰기 필요·멈춤이면 바로 대본 정리 후 어르신께 확인 요청
+      const t = str(b.text, 8000); if (t.length < 10) return BAD(res, '말씀을 10자 이상 적어 주세요');
+      if (['approved', 'rejected', 'dropped'].includes(st.status)) return BAD(res, '이미 끝난 이야기예요');
+      st.transcript = t; storyLog(org, st, user.name, '담당자가 받아쓰기를 적음/고침'); save();
+      if (['needText', 'hold'].includes(st.status)) { startDraft(org, elder, st, user.name).catch(e => console.error(e)); return json(res, 200, { ok: true, drafting: true }); }
+      emit('story', {}, org.id); return json(res, 200, { ok: true });
+    }
+    if (b.op === 'redraft') {
+      if (!['hold', 'needText', 'review'].includes(st.status)) return BAD(res, '지금은 다시 정리할 수 없어요');
+      if (!st.transcript) return BAD(res, '받아쓰기가 없어요. 먼저 말씀을 글로 옮겨 주세요');
+      startDraft(org, elder, st, user.name).catch(e => console.error(e));
+      return json(res, 200, { ok: true, drafting: true });
+    }
+    if (b.op === 'approve') {
+      if (st.status !== 'review') return BAD(res, '어르신이 확인한 이야기만 넘길 수 있어요');
+      st.status = 'approved'; st.review = { by: user.name, at: Date.now(), note };
+      storyLog(org, st, user.name, `영상 제작으로 넘김${note ? ': ' + note : ''}`); save(); emit('story', {}, org.id);
+      if (elder.tgChatId && elder.active !== false) elderSay(elder, `「${st.draft ? st.draft.title : '이야기'}」 이야기를 담당자가 확인했어요. 영상으로 만들게요. 고맙습니다.`);
+      return json(res, 200, { ok: true });
+    }
+    if (b.op === 'reject') {
+      if (['approved', 'rejected', 'dropped'].includes(st.status)) return BAD(res, '이미 끝난 이야기예요');
+      if (!note) return BAD(res, '어르신께 전할 이유를 적어 주세요');
+      st.status = 'rejected'; st.review = { by: user.name, at: Date.now(), note }; if (elder.cur === st.id) elder.cur = null;
+      storyLog(org, st, user.name, `영상으로 만들지 않음: ${note}`); save(); emit('story', {}, org.id);
+      if (elder.tgChatId && elder.active !== false) elderSay(elder, `이번 이야기는 영상으로 만들지 않기로 했어요.\n이유: ${note}\n\n들려주신 활동은 그대로 기록돼요. 다음 이야기도 기다릴게요.`, [[B('다음 이야기 하기', 'go')]]);
+      return json(res, 200, { ok: true });
+    }
+    return BAD(res, '알 수 없는 요청이에요');
+  }
+  return BAD(res, '없는 주소예요', 404);
 }
 
 // ---------- 토큰 API (블록체인과 같은 인터페이스) ----------
@@ -3220,7 +3641,7 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { ...SITE_HEADERS, 'cache-control': 'public, max-age=60' });
     return res.end(v.html);
   }
-  const file = path.join(__dirname, 'public', p === '/' ? 'index.html' : p === '/admin' ? 'admin.html' : p === '/expert' ? 'expert.html' : path.normalize(p).replace(/^(\.\.[/\\])+/, ''));
+  const file = path.join(__dirname, 'public', p === '/' ? 'index.html' : p === '/admin' ? 'admin.html' : p === '/expert' ? 'expert.html' : p === '/story' ? 'story.html' : path.normalize(p).replace(/^(\.\.[/\\])+/, ''));
   if (!file.startsWith(path.join(__dirname, 'public'))) { res.writeHead(403); return res.end(); }
   fs.readFile(file, (err, data) => {
     if (err) { res.writeHead(404); return res.end('없음'); }

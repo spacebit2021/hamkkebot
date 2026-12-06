@@ -4,3 +4,4 @@ data.json
 *.log
 portal/portal-data.json
 portal/portal-data.json.tmp
+data-media/
