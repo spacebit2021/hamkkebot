@@ -3123,14 +3123,64 @@ async function bindElder(msg, code) {
     Object.assign(e, { tgChatId: msg.chat.id, tgUid: msg.from && msg.from.id, linkedAt: Date.now(), code: null });
     save();
     storyNote(o, `${e.name} 어르신이 텔레그램과 연결됐어요.`);
-    return elderSay(e, `${e.name}님, 반갑습니다. ${o.name}의 이야기 봇이에요.\n\n이야기를 들려주시면 영상으로 만들어 드려요.\n들려주신 활동은 영상이 나가는 것과 상관없이 기록돼요.\n\n아래 [이야기 시작]을 눌러 주세요.`, [[B('이야기 시작', 'go')]]);
+    return elderSay(e, `${e.name}님, 반갑습니다. ${o.name}의 이야기 봇이에요.\n\n이야기를 들려주시면 영상으로 만들어 드려요.\n들려주신 활동은 영상이 나가는 것과 상관없이 기록돼요.\n\n요즘 어떻게 지내시는지 알려 주시면 그에 맞는 질문을 드려요.\n아래 버튼을 눌러 주세요.`, [[B('이야기 시작', 'go')], [B('요즘 제 상황 알려주기', 'sit')]]);
   }
   return tgSend(msg.chat.id, '연결 코드가 맞지 않아요. 담당자에게 받은 코드를 다시 확인해 주세요.');
 }
 
+const Q_BUTTONS = () => [[B('다른 질문', 'q'), B('오늘은 쉴게요', 'rest')], [B('요즘 제 상황 알려주기', 'sit')]];
 async function askQuestion(org, elder) {
   elder.prompt = STORY.nextPrompt(org, elder); save();
-  return elderSay(elder, `오늘의 질문\n「${elder.prompt}」\n\n화면 아래 마이크(🎤) 버튼을 누른 채로 1~3분 말씀해 주세요. 다 말씀하시면 손을 떼세요.\n사진을 먼저 보내셔도 돼요.`, [[B('다른 질문', 'q')]]);
+  return elderSay(elder, `오늘의 질문\n「${elder.prompt}」\n\n화면 아래 마이크(🎤) 버튼을 누른 채로 1~3분 말씀해 주세요. 다 말씀하시면 손을 떼세요.\n짧게 말씀하셔도 괜찮아요. 사진을 먼저 보내셔도 돼요.`, Q_BUTTONS());
+}
+
+// ----- 어르신 지금 상황 → 맞춤 질문 -----
+// 상황 내용은 민감할 수 있어 기업방·텔레그램 그룹 알림에 쓰지 않음. AI 질문 만들기와 「어르신 이야기」 화면에만
+const SIT_WAIT_MIN = 30;
+function setSituation(org, elder, text, by, source) {
+  elder.situation = { text: String(text).slice(0, 1000), at: Date.now(), by, source, consent: source === 'telegram' ? '본인' : '담당자 확인' };
+  elder.qset = null; elder.awaitSit = null; elder.sitDraft = null;
+  KB.append(org.id, 'story', { at: Date.now(), op: 'situation', elderId: elder.id, by, source }); // 내용은 elder.situation에만
+  save(); emit('story', {}, org.id);
+}
+// AI로 맞춤 질문 만들기. 실패하면 기관·기본 질문을 그대로 씀
+async function genQuestions(org, elder, by) {
+  if (!elder.situation || !elder.situation.text) return { error: '지금 상황이 등록되지 않았어요.' };
+  const room = storyRoom(org), forAt = elder.situation.at;
+  return ACT.run({ orgId: org.id, roomId: room ? room.id : null, roomName: room ? room.name : '어르신 1:1', botId: 'story', member: { k: 'e:' + elder.id, kind: 'elder', name: elder.name } }, async () => {
+    if (!AI_READY) return { error: '서버에 AI 연결이 설정되지 않았어요.' };
+    const cost = costOf('story_q');
+    if (!reserveTokens(org, cost)) return { error: `토큰 잔액이 부족해요 (필요 ${cost}, 잔액 ${org.wallet}).` };
+    const r = await callClaude(STORY.Q_ROLE, STORY.qInput(elder), 1200);
+    const list = !r.error && STORY.parseQuestions(r.text);
+    if (!list) { refundTokens(org, cost); return { error: r.error || '질문을 만들지 못했어요.' }; }
+    if (!elder.situation || elder.situation.at !== forAt) { refundTokens(org, cost); return { error: '그사이 상황이 바뀌었어요.' }; }
+    chargeRecord(org, cost, { botId: 'story_q', botName: '어르신 이야기 봇 맞춤 질문 만들기', roomId: room ? room.id : null, roomName: room ? room.name : '어르신 1:1' });
+    elder.qset = { list, i: 0, at: Date.now(), forAt, by: 'AI' };
+    KB.append(org.id, 'story', { at: Date.now(), op: 'questions', elderId: elder.id, by, n: list.length });
+    save(); emit('story', {}, org.id);
+    return { ok: true, list };
+  });
+}
+async function genAndNotify(org, elder, by) {
+  const r = await genQuestions(org, elder, by);
+  if (!r.ok) storyNote(org, `${elder.name} 어르신 맞춤 질문을 만들지 못했어요: ${r.error} 지금은 기본 질문을 써요. 「어르신 이야기 → 어르신 → 상황·질문」에서 다시 만들 수 있어요.`);
+  else storyNote(org, `${elder.name} 어르신의 지금 상황에 맞춘 질문 ${r.list.length}개를 만들었어요. 「어르신 이야기 → 어르신 → 상황·질문」에서 확인·수정할 수 있어요.`);
+  return r;
+}
+async function elderSituation(org, elder, msg) {
+  let text = String(msg.text || '').trim();
+  const v = msg.voice || msg.audio;
+  if (v) {
+    const d = await tgDownloadBin(v.file_id, 20 * 1024 * 1024);
+    if (d.error) return elderSay(elder, d.error);
+    const r = await ACT.run({ orgId: org.id, botId: 'story', member: { k: 'e:' + elder.id, kind: 'elder', name: elder.name } }, () => STT.transcribe(d.buf, 'situation.oga', 'audio/ogg'));
+    if (!r.text) { elder.awaitSit = null; save(); storyNote(org, `${elder.name} 어르신이 지금 상황을 음성으로 알려 주셨는데 글로 옮기지 못했어요. 어르신께 여쭤 「상황·질문」에 적어 주세요.`); return elderSay(elder, '말씀은 잘 들었는데 글로 옮기지 못했어요. 담당자가 여쭤보고 적어 둘게요. 지금은 다른 질문으로 이야기 나눠요.', [[B('이야기 시작', 'go')]]); }
+    text = r.text;
+  }
+  if (text.length < 4) return elderSay(elder, '요즘 어떻게 지내시는지 한두 마디라도 말씀(🎤)이나 글로 알려 주세요.');
+  elder.sitDraft = text.slice(0, 1000); save();
+  return elderSay(elder, `이렇게 들었어요.\n\n"${elder.sitDraft}"\n\n이 내용에 맞춰 질문을 드릴까요? 알려 주신 내용은 질문을 만들 때와 담당자만 봐요.`, [[B('네, 맞아요', 'sok')], [B('다시 말할게요', 'sre')], [B('그냥 기본 질문으로', 'sno')]]);
 }
 
 async function handleElder(org, elder, msg) {
@@ -3143,6 +3193,7 @@ async function handleElder(org, elder, msg) {
     if (st) { st.status = 'dropped'; storyLog(org, st, elder.name, '어르신이 그만둠'); elder.cur = null; save(); emit('story', {}, org.id); }
     return elderSay(elder, '알겠습니다. 다음에 또 이야기 들려주세요.', [[B('이야기 시작', 'go')]]);
   }
+  if (elder.awaitSit && Date.now() - elder.awaitSit < SIT_WAIT_MIN * 6e4 && (msg.voice || msg.audio || (text && !text.startsWith('/')))) return elderSituation(org, elder, msg);
   const voice = msg.voice || msg.audio;
   const photo = msg.photo && msg.photo.length ? msg.photo[msg.photo.length - 1] : (msg.document && /^image\/(jpeg|png|webp)$/.test(msg.document.mime_type || '') ? msg.document : null);
   if (voice) return elderVoice(org, elder, st, voice);
@@ -3291,6 +3342,22 @@ async function handleStoryCallback(cq) {
   const { org, elder } = el;
   ensureStory(org);
   const clear = () => cq.message && tg('editMessageReplyMarkup', { chat_id: chatId, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [] } });
+  if (act === 'sit') {
+    const cur = elder.cur && storyById(org, elder.cur);
+    if (cur && STORY.OPEN.has(cur.status) && cur.status !== 'voice') return elderGuide(org, elder, cur);
+    elder.awaitSit = Date.now(); elder.sitDraft = null; save();
+    return elderSay(elder, `요즘 어떻게 지내시는지 편하게 말씀(🎤)이나 글로 알려 주세요.\n예: "매달 병원에서 치료를 받고 있어요", "손주를 돌보고 있어요"${elder.situation ? `\n\n지금 알고 있는 내용: "${elder.situation.text.slice(0, 200)}"` : ''}`);
+  }
+  if (act === 'sok' || act === 'sre' || act === 'sno') {
+    clear();
+    if (act === 'sre') { elder.awaitSit = Date.now(); elder.sitDraft = null; save(); return elderSay(elder, '다시 말씀해 주세요.'); }
+    if (act === 'sno' || !elder.sitDraft) { elder.awaitSit = null; elder.sitDraft = null; save(); return askQuestion(org, elder); }
+    setSituation(org, elder, elder.sitDraft, elder.name, 'telegram');
+    elderSay(elder, '알려 주셔서 고맙습니다. 이에 맞춰 질문을 준비할게요.');
+    await genAndNotify(org, elder, elder.name);
+    return askQuestion(org, elder);
+  }
+  if (act === 'rest') { clear(); elder.prompt = ''; save(); return elderSay(elder, '네, 오늘은 편히 쉬세요. 이야기하고 싶으실 때 언제든 아래 버튼을 눌러 주세요.', [[B('이야기 시작', 'go')]]); }
   if (act === 'go' || act === 'q') {
     const cur = elder.cur && storyById(org, elder.cur);
     if (cur && STORY.OPEN.has(cur.status) && cur.status !== 'voice') return elderGuide(org, elder, cur);
@@ -3356,9 +3423,10 @@ async function storyApi(req, res, p, org, user) {
   const month = /^\d{4}-\d{2}$/.test(qs.get('month') || '') ? qs.get('month') : STORY.monthOf(Date.now());
   if (p === '/api/story' && req.method === 'GET') {
     return json(res, 200, {
-      me: { name: user.name, owner: isOwner(user) }, org: org.name, wallet: org.wallet, cost: costOf('story'),
+      me: { name: user.name, owner: isOwner(user) }, org: org.name, wallet: org.wallet, cost: costOf('story'), costQ: costOf('story_q'),
       ready: { telegram: !!tgUsername, stt: STT.ready(), ai: AI_READY }, roomHasBot: !!storyRoom(org),
-      elders: org.elders.map(e => ({ id: e.id, name: e.name, memo: e.memo || '', active: e.active !== false, linked: !!e.tgChatId, linkedAt: e.linkedAt || null, code: e.tgChatId ? null : e.code, link: e.tgChatId || !e.code ? null : elderLink(e.code), createdAt: e.createdAt, stories: org.stories.filter(s => s.elderId === e.id).length })),
+      elders: org.elders.map(e => ({ id: e.id, name: e.name, memo: e.memo || '', active: e.active !== false, linked: !!e.tgChatId, linkedAt: e.linkedAt || null, code: e.tgChatId ? null : e.code, link: e.tgChatId || !e.code ? null : elderLink(e.code), createdAt: e.createdAt, stories: org.stories.filter(s => s.elderId === e.id).length,
+        situation: e.situation || null, questions: e.qset ? { list: e.qset.list, at: e.qset.at, by: e.qset.by, next: e.qset.list.length ? (e.qset.i || 0) % e.qset.list.length : 0, stale: !!(e.situation && e.qset.forAt !== e.situation.at) } : null })),
       stories: org.stories.slice().reverse().slice(0, 300).map(s => storyView(org, s)),
       prompts: org.storyPrompts || [], defaultPrompts: STORY.DEFAULT_PROMPTS, rates: org.storyRates || {}, actTypes: STORY.ACT_TYPES,
       report: STORY.monthReport(org, month), month,
@@ -3385,6 +3453,24 @@ async function storyApi(req, res, p, org, user) {
     else if (b.op === 'off') e.active = false;
     else if (b.op === 'on') e.active = true;
     else if (b.op === 'edit') { const n = str(b.name, 20); if (!n) return BAD(res, '성함을 적어 주세요'); e.name = n; e.memo = str(b.memo, 100); }
+    else if (b.op === 'situation') { // 지금 상황 → 맞춤 질문 (건강 등 민감한 내용일 수 있어 본인·보호자 동의 확인 필수)
+      const t = str(b.text, 1000);
+      if (t.length < 4) return BAD(res, '지금 상황을 4자 이상 적어 주세요');
+      if (b.consent !== true) return BAD(res, '어르신(또는 보호자)이 이 내용으로 질문을 받는 데 동의했는지 확인해 주세요');
+      setSituation(org, e, t, user.name, 'web');
+      const r = await genQuestions(org, e, user.name);
+      return json(res, 200, { ok: true, generated: !!r.ok, error: r.ok ? null : r.error, questions: r.ok ? r.list : [] });
+    }
+    else if (b.op === 'regen') {
+      if (!e.situation) return BAD(res, '먼저 지금 상황을 적어 주세요');
+      const r = await genQuestions(org, e, user.name);
+      return r.ok ? json(res, 200, { ok: true, questions: r.list }) : BAD(res, r.error);
+    }
+    else if (b.op === 'questions') { // 담당자가 질문을 직접 고침 (비우면 맞춤 질문을 쓰지 않음)
+      const list = STORY.parsePrompts(b.text);
+      e.qset = list.length ? { list, i: 0, at: Date.now(), forAt: e.situation ? e.situation.at : null, by: user.name } : null;
+    }
+    else if (b.op === 'clearSituation') { e.situation = null; e.qset = null; e.awaitSit = null; e.sitDraft = null; }
     else return BAD(res, '알 수 없는 요청이에요');
     KB.append(org.id, 'story', { at: Date.now(), op: 'elder-' + b.op, elderId: e.id, by: user.name });
     save(); emit('story', {}, org.id);

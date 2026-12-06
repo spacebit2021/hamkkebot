@@ -31,12 +31,13 @@ const c0 = STORY.csv(org, '2026-12');
 chk('CSV: BOM·머리글·합계 줄', c0.startsWith('﻿날짜,어르신') && c0.includes('합계,김순자,1편') && c0.includes('2026-12-03,김순자,1,경험 제공,2.5'));
 
 // --- 통합 (가짜 텔레그램 · 가짜 STT · 가짜 AI) ---
-const queue = [], sent = []; let waiter = null, mid = 100, sttN = 0, sttDown = false, llmCalls = [];
+const queue = [], sent = []; let waiter = null, mid = 100, sttN = 0, sttDown = false, llmCalls = [], qCalls = [], sttText = null;
 const DRAFT = n => JSON.stringify({ title: '동부시장 이야기', summary: ['젊을 때 동부시장에서 장사', '새벽 네 시에 문을 열었음', '단골손님이 많았음'], script: n === 1 ? '저는 1975년부터 동부시장에서 장사를 했어요. 새벽 4시에 문을 열었지요.' : '저는 동부시장에서 장사를 했어요. 새벽 4시에 문을 열었지요.', checks: n === 1 ? ['단골손님 실명이 나옴'] : [] });
 global.fetch = async (url, opt = {}) => {
   const u = String(url), ok = x => ({ ok: true, status: 200, json: async () => x });
+  if (u.includes('/v1/messages') && JSON.parse(opt.body).system.includes('인터뷰 작가')) { const b = JSON.parse(opt.body); qCalls.push(b); const chemo = b.messages[0].content.includes('항암'); return ok({ stop_reason: 'end_turn', content: [{ type: 'text', text: (chemo ? ['1. 항암 치료 받으러 가는 날 아침은 어떻게 시작하세요?', '2. 치료받으러 갈 때 누가 곁에 있어 주나요?', '3. 치료받는 동안 마음을 편하게 해 주는 것이 있나요?', '4. 치료 뒤 집에 돌아오면 어떻게 쉬세요?', '5. 요즘 입맛이 당기는 음식 이야기를 들려주세요.', '6. 같은 치료를 받는 분들께 해 주고 싶은 말이 있나요?', '7. 젊을 때 가장 좋아하던 노래 이야기를 들려주세요.', '8. 요즘 가장 고마운 사람 이야기를 들려주세요.'] : ['손주들과 보내는 하루는 어떻게 시작되나요?', '손주가 처음 할머니라고 불렀던 날 이야기를 들려주세요.', '손주들이 좋아하는 할머니 음식은 무엇인가요?']).join('\n') }] }); }
   if (u.includes('/v1/messages')) { const b = JSON.parse(opt.body); llmCalls.push(b); return ok({ stop_reason: 'end_turn', content: [{ type: 'text', text: DRAFT(llmCalls.length) }], usage: { input_tokens: 100, output_tokens: 50 } }); }
-  if (u.includes('/v1/audio/transcriptions')) { sttN++; if (sttDown) return { ok: false, status: 503, json: async () => ({}) }; return ok({ text: sttN === 1 ? '젊을 때 동부시장에서 장사를 했어요 새벽 4시에 문을 열었지요' : sttN === 2 ? '단골손님이 많았어요' : '시장 이름은 동부시장이 맞고 연도는 모르겠어요' }); }
+  if (u.includes('/v1/audio/transcriptions')) { sttN++; if (sttDown) return { ok: false, status: 503, json: async () => ({}) }; return ok({ text: sttText ? sttText : sttN === 1 ? '젊을 때 동부시장에서 장사를 했어요 새벽 4시에 문을 열었지요' : sttN === 2 ? '단골손님이 많았어요' : '시장 이름은 동부시장이 맞고 연도는 모르겠어요' }); }
   if (u.includes('/file/bot')) return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([79, 103, 103, 83, 1, 2, 3]).buffer };
   if (u.endsWith('/getMe')) return ok({ ok: true, result: { username: 'hbbot' } });
   if (u.includes('getUpdates')) return new Promise(res => { const f = () => { if (queue.length) res(ok({ ok: true, result: queue.splice(0) })); else waiter = f; }; f(); });
@@ -204,6 +205,63 @@ const C1 = 5001, C2 = 5002;
   chk('화면 /story 열림', (await U('/story')).s === 200);
   chk('로그인 없이 API 막힘', (await mk()('/api/story')).s === 401);
   // 사용 내역: 어르신으로 기록
+  // ===== 지금 상황 → 맞춤 질문 =====
+  const kim = (await U('/api/story')).j.elders.find(e => e.name === '김순자');
+  chk('지금 상황: 동의 확인 없으면 거부', (await M(`/api/story/elders/${kim.id}`, { op: 'situation', text: '췌장암으로 투병 중이고 매달 항암 치료를 받아요' })).s === 400);
+  let w1 = (await M('/api/story')).j.wallet;
+  r = await M(`/api/story/elders/${kim.id}`, { op: 'situation', text: '췌장암으로 투병 중이고 매달 항암 치료를 받아요', consent: true });
+  sv = (await M('/api/story')).j;
+  let ke = sv.elders.find(e => e.id === kim.id);
+  chk('담당자가 상황 등록 → AI가 맞춤 질문 8개 (토큰 1개)', r.j.generated && r.j.questions.length === 8 && ke.questions.list[0].includes('항암') && ke.situation.source === 'web' && sv.wallet === w1 - 1);
+  chk('질문 만들기 규칙: 상황만 근거, 예후·죽음·의학 판단 묻지 않기', qCalls.length === 1 && qCalls[0].messages[0].content.includes('매달 항암') && qCalls[0].system.includes('예후') && qCalls[0].system.includes('지어내서'));
+  st = (await U('/api/state')).j;
+  chk('상황 내용(병명)은 기업방 알림에 나가지 않음', !st.rooms[0].msgs.some(x => /췌장암|항암/.test(x.text || '')));
+  { const open3 = (await M('/api/story')).j.stories.find(x => x.elderName === '김순자' && x.status === 'confirm'); push(cb(C1, 'st|ok|' + open3.id)); await sl(150); } // 진행 중이던 이야기 #3을 마침
+  push(cb(C1, 'st|go|-')); await sl(100);
+  m = lastTo(C1);
+  chk('어르신께 맞춤 질문 1번부터 + [다른 질문] [오늘은 쉴게요] [요즘 제 상황 알려주기]', m.text.includes('항암 치료 받으러 가는 날 아침') && btn(m, '다른 질문') && btn(m, '오늘은 쉴게요') && btn(m, '요즘 제 상황 알려주기'));
+  push(cb(C1, 'st|q|-')); await sl(100);
+  chk('[다른 질문] → 맞춤 질문 2번', lastTo(C1).text.includes('누가 곁에 있어 주나요'));
+  push(cb(C1, 'st|rest|-')); await sl(100);
+  chk('[오늘은 쉴게요] → 쉬라는 인사 + [이야기 시작] (질문 지움)', lastTo(C1).text.includes('오늘은 편히 쉬세요') && btn(lastTo(C1), '이야기 시작'));
+  r = await M(`/api/story/elders/${kim.id}`, { op: 'questions', text: '항암 치료 다녀온 날 저녁 이야기를 들려주세요\n요즘 마당에 핀 꽃 이야기를 들려주세요' });
+  ke = (await M('/api/story')).j.elders.find(e => e.id === kim.id);
+  chk('담당자가 질문을 직접 고침 → 처음부터 그 질문으로', r.j.ok && ke.questions.by === '최담당' && ke.questions.list.length === 2 && ke.questions.next === 0);
+  push(cb(C1, 'st|go|-')); await sl(100);
+  chk('고친 질문을 보냄', lastTo(C1).text.includes('항암 치료 다녀온 날 저녁'));
+  await A(`/api/admin/orgs/${o}/charge`, { amount: 5 });
+  r = await M(`/api/story/elders/${kim.id}`, { op: 'regen' });
+  chk('AI로 다시 만들기', r.j.ok && qCalls.length === 2 && (await M('/api/story')).j.elders.find(e => e.id === kim.id).questions.by === 'AI');
+  // 어르신이 텔레그램으로 직접 알림 (글)
+  r = await U('/api/story/elders', { name: '이복례' }); const C3 = 5003;
+  push(pm(C3, { text: r.j.code })); await sl(100);
+  m = lastTo(C3);
+  chk('연결 인사에 [요즘 제 상황 알려주기]', btn(m, '요즘 제 상황 알려주기'));
+  push(cb(C3, 'st|sit|-')); await sl(80);
+  chk('상황 알려주기 → 말씀이나 글로 안내', lastTo(C3).text.includes('요즘 어떻게 지내시는지'));
+  push(pm(C3, { text: '손주 둘을 매일 돌보고 있어요' })); await sl(100);
+  m = lastTo(C3);
+  chk('들은 내용 되읽기 + [네, 맞아요] [다시 말할게요] [그냥 기본 질문으로]', m.text.includes('"손주 둘을 매일 돌보고 있어요"') && btn(m, '네, 맞아요') && btn(m, '다시 말할게요') && btn(m, '그냥 기본 질문으로'));
+  push(cb(C3, 'st|sre|-')); await sl(80);
+  chk('[다시 말할게요]', lastTo(C3).text.includes('다시 말씀해 주세요'));
+  // 음성으로 다시 (받아쓰기 됨)
+  sttText = '손주 둘을 매일 돌봐요 학교 끝나면 데리러 가요';
+  push(pm(C3, { voice: { file_id: 'v9', duration: 15 } })); await sl(200);
+  m = lastTo(C3);
+  chk('음성으로 알린 상황도 받아쓰기 후 되읽기 (이야기는 만들지 않음)', m.text.includes('학교 끝나면 데리러') && !(await U('/api/story')).j.stories.some(x => x.elderName === '이복례'));
+  push(cb(C3, 'st|sok|-')); await sl(300);
+  sv = (await U('/api/story')).j; const lee = sv.elders.find(e => e.name === '이복례');
+  chk('[네, 맞아요] → 상황 저장(어르신 본인) → 맞춤 질문 → 첫 질문', lee.situation.source === 'telegram' && lee.situation.text.includes('학교 끝나면') && lee.questions.list.length === 3 && lastTo(C3).text.includes('손주들과 보내는 하루'));
+  sttText = null;
+  // 잔액 없으면: 상황은 저장, 질문은 기본으로
+  await A(`/api/admin/orgs/${o}/deduct`, { amount: (await M('/api/story')).j.wallet });
+  r = await M(`/api/story/elders/${lee.id}`, { op: 'situation', text: '요즘 노인복지관에서 합창을 배워요', consent: true });
+  chk('잔액 0 → 상황은 저장, 질문은 못 만듦(이유 안내), 예전 질문 지움', r.j.ok && !r.j.generated && /잔액/.test(r.j.error) && !(await U('/api/story')).j.elders.find(e => e.id === lee.id).questions);
+  push(cb(C3, 'st|go|-')); await sl(100);
+  chk('맞춤 질문이 없으면 기관 질문 목록으로', lastTo(C3).text.includes('우리 동네 자랑을 들려주세요') || lastTo(C3).text.includes('처음 받은 월급'));
+  r = await M(`/api/story/elders/${kim.id}`, { op: 'clearSituation' });
+  ke = (await M('/api/story')).j.elders.find(e => e.id === kim.id);
+  chk('상황 지우기 → 상황·맞춤 질문 모두 지움', r.j.ok && !ke.situation && !ke.questions);
   const us = (await U('/api/usage')).j, em = us.members.find(x => x.kind === 'elder' && x.name === '김순자');
   chk('AI 사용 내역: 어르신(elder)으로 대본 정리 호출·토큰, 받아쓰기도 기록', em && em.calls >= 4 && em.hb >= 4 && us.recent.some(x => x.purpose === '음성 받아쓰기'));
   console.log(FAILS ? `실패 ${FAILS}개` : '모두 통과');

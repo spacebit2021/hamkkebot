@@ -47,7 +47,7 @@ const ROLE = `당신은 어르신이 음성으로 들려준 이야기를 유튜�
 - 어르신 본인의 1인칭 말투를 살립니다. 반복·군말·받아쓰기 오류로 보이는 부분만 정리하고, 순서를 알아듣기 쉽게 다듬습니다.
 - 알아듣기 어렵거나 받아쓰기가 틀린 것 같은 부분은 고쳐 쓰지 말고 [확인 필요: 무엇] 으로 남깁니다.
 - [고쳐 말한 내용]이 있으면 그것이 맞는 내용입니다. 앞의 대본에서 그 부분을 바꾸세요.
-- 건강·약·투자·법률에 대해 조언처럼 들리는 말이 있으면 대본에서 빼고 checks에 적으세요.
+- 어르신이 직접 겪은 투병·치료·돌봄 경험은 어르신 말 그대로 살리세요. 다만 다른 사람에게 치료법·약·투자·법률을 권하거나 효과를 단정하는 말은 대본에서 빼고 checks에 적으세요.
 - 다른 사람의 실명·연락처·주소가 나오면 checks에 적으세요.
 - 대본은 1~3분 분량으로 소리 내어 읽기 좋게.
 출력: 아래 형식의 JSON 하나만. 앞뒤에 다른 글이나 코드 블록 표시를 쓰지 마세요.
@@ -148,14 +148,41 @@ function csv(org, month) {
   return '﻿' + [head, ...rows, ...sum].map(r => r.map(q).join(',')).join('\r\n');
 }
 
-// 오늘의 질문: 기관이 정한 질문 목록(org.storyPrompts)이 있으면 그것, 없으면 기본 목록을 차례로
+// 오늘의 질문: 어르신 맞춤 질문(elder.qset — 지금 상황으로 만든 것)이 있으면 그것을 먼저,
+// 없으면 기관이 정한 질문 목록(org.storyPrompts), 그것도 없으면 기본 목록을 차례로
 function nextPrompt(org, elder) {
+  const qs = elder.qset && Array.isArray(elder.qset.list) && elder.qset.list.length ? elder.qset : null;
+  if (qs) { const q = qs.list[(qs.i || 0) % qs.list.length]; qs.i = (qs.i || 0) + 1; return q; }
   const list = (org.storyPrompts && org.storyPrompts.length ? org.storyPrompts : DEFAULT_PROMPTS);
   const q = list[(elder.qn || 0) % list.length]; elder.qn = (elder.qn || 0) + 1;
   return q;
+}
+
+// ---------- 어르신 맞춤 질문 ----------
+// elder.situation = { text, at, by, source:'web'|'telegram', consent:'본인'|'담당자 확인' }  — 건강 등 민감한 내용일 수 있음:
+//   기업방·텔레그램 그룹 알림에는 내용을 쓰지 않고, 질문 만들기(AI)와 「어르신 이야기」 화면에만 씀
+// elder.qset = { list:[질문], i, at, forAt(상황 시각), by:'AI'|담당자 이름 }
+const Q_ROLE = `당신은 어르신의 삶의 이야기를 영상으로 남기는 일을 돕는 인터뷰 작가입니다. [어르신의 지금 상황]을 읽고, 어르신이 휴대폰에 대고 1~3분 동안 편하게 말할 수 있는 맞춤 질문을 만드세요.
+규칙:
+- 질문 8개. 6개는 지금 상황에서 겪고 있는 일을 묻고, 2개는 가볍게 답할 수 있는 일상·추억 질문으로.
+- 상황에서의 '경험'을 묻습니다: 하루하루 어떻게 지내는지, 그날의 순서와 준비, 곁에서 돕는 사람, 힘이 되는 것, 작은 즐거움, 달라진 생각, 같은 처지의 분들이나 가족에게 해 주고 싶은 말.
+- 병이 있으면: 예후·남은 시간·죽음·통증의 정도·검사 수치를 직접 묻지 마세요. 치료가 효과 있는지, 어떤 치료를 권하는지 같은 의학적 판단을 묻거나 담지 마세요. 어르신이 스스로 꺼내면 이야기할 수 있게 열어 두되, 먼저 파고들지 마세요.
+- 경제적 어려움·가족 갈등처럼 아픈 부분은 직접 캐묻지 마세요.
+- 상황에 없는 사실(병명·가족 관계·장소·횟수)을 지어내서 질문에 넣지 마세요. 상황에 있는 말만 쓰세요.
+- 존댓말, 한 문장, 40자 안팎, 어려운 말 없이. 예/아니오로 끝나지 않는 열린 질문으로. "~이야기를 들려주세요", "~어떠세요?" 같은 부드러운 말투.
+- 출력: 질문만 한 줄에 하나씩 8줄. 번호·머리말·설명을 쓰지 마세요.`;
+const qInput = (elder) => `[어르신]\n${elder.name}\n\n[어르신의 지금 상황]\n${(elder.situation && elder.situation.text) || ''}`;
+function parseQuestions(text) {
+  const out = [];
+  for (let line of String(text || '').split('\n')) {
+    line = line.replace(/^\s*(?:[-*·•]|\d{1,2}[.)]|Q\d*[.:)]?)\s*/i, '').replace(/^["“「]|["”」]$/g, '').trim();
+    if (line.length < 6 || line.length > 120 || /^\[|^질문|^다음|:$/.test(line)) continue;
+    if (!out.includes(line)) out.push(line);
+  }
+  return out.length >= 3 ? out.slice(0, 12) : null;
 }
 function parsePrompts(text) {
   return String(text || '').split('\n').map(s => s.trim()).filter(Boolean).map(s => s.slice(0, 120)).slice(0, 50);
 }
 
-module.exports = { ACT_TYPES, ACT_NAME, STATUS_NAME, OPEN, MAX_PHOTOS, MAX_AUDIO, MAX_FIXES, MIN_VOICE_SEC, DEFAULT_PROMPTS, ROLE, draftInput, parseDraft, newFacts, logAct, cleanRates, monthReport, csv, nextPrompt, parsePrompts, monthOf, dayOf };
+module.exports = { ACT_TYPES, ACT_NAME, STATUS_NAME, OPEN, MAX_PHOTOS, MAX_AUDIO, MAX_FIXES, MIN_VOICE_SEC, DEFAULT_PROMPTS, ROLE, Q_ROLE, qInput, parseQuestions, draftInput, parseDraft, newFacts, logAct, cleanRates, monthReport, csv, nextPrompt, parsePrompts, monthOf, dayOf };
