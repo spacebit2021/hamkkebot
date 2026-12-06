@@ -47,6 +47,8 @@ const TODO = require('./todo');
 const SEC = require('./security');
 const MARKET = require('./market');
 const STORY = require('./story');
+const VIDEO = require('./video');
+const YT = require('./youtube').create(process.env);
 // 기본 봇 + 기업이 직접 만든 봇(S.customBots). 직접 만든 봇은 승인된 정의(def)가 있을 때만 쓸 수 있음
 const BUILTIN_ROLE = kind => (BOTS.find(b => b.kind === kind) || {}).role || '';
 const COMMON_RULES = `\n\n[함께봇 공통 규칙]\n- 기업 정보와 대화에 있는 사실만 쓰세요. 수치·인증·수상·후기·연락처를 지어내지 말고, 모르면 [확인 필요]로 남기세요.\n- 한국어로 답하세요.`;
@@ -3106,7 +3108,7 @@ function queueStt(org, elder, st, a, buf, ext) {
   const prev = STT_JOBS.get(st.id) || Promise.resolve();
   const job = prev.then(() => ACT.run({ orgId: org.id, roomId: null, roomName: '어르신 1:1', botId: 'story', member: { k: 'e:' + elder.id, kind: 'elder', name: elder.name } }, async () => {
     const r = await STT.transcribe(buf, `voice.${ext}`, ext === 'mp3' ? 'audio/mpeg' : ext === 'm4a' ? 'audio/mp4' : 'audio/ogg');
-    if (r.text) { a.text = r.text; if (st.status !== 'needText' || !st.transcript) st.transcript = audioText(st); }
+    if (r.text) { a.text = r.text; if (r.segments) a.segments = r.segments; if (st.status !== 'needText' || !st.transcript) st.transcript = audioText(st); }
     else { a.sttError = r.error === 'off' ? '받아쓰기 꺼짐' : r.error; st.sttError = a.sttError; }
     save();
   }));
@@ -3379,6 +3381,17 @@ async function handleStoryCallback(cq) {
     if (st.people === 'no') elderSay(elder, '알려 주셔서 고맙습니다. 그분 얼굴은 영상에서 가리거나 사진을 빼고 만들게요.');
     return startDraft(org, elder, st);
   }
+  if (act === 'yok' || act === 'yno') {
+    const v = st.video;
+    if (!v || v.status !== 'ready' || v.elder !== 'sent') { clear(); return elderSay(elder, v && (v.elder === 'ok' || v.elder === 'no') ? '이미 답해 주셨어요. 고맙습니다.' : '지난 영상이에요.'); }
+    clear();
+    v.elder = act === 'yok' ? 'ok' : 'no'; v.elderAt = Date.now();
+    if (act === 'yok') v.consent = { kind: 'elder', by: elder.name, at: Date.now(), note: '텔레그램 버튼' };
+    storyAct(org, elder, st, 'review', { note: act === 'yok' ? '올려도 됨' : '올리지 말 것' });
+    storyLog(org, st, elder.name, `영상 v${v.n} 확인: ${act === 'yok' ? '유튜브에 올려도 돼요' : '올리지 말아 주세요'}`); save();
+    storyNote(org, `${elder.name} 어르신이 이야기 #${st.n} 영상을 보고 ${act === 'yok' ? '유튜브에 올려도 된다고 하셨어요' : '올리지 말아 달라고 하셨어요. 올리지 않아요'}.`);
+    return elderSay(elder, act === 'yok' ? '확인해 주셔서 고맙습니다. 담당자가 유튜브에 올리고 알려 드릴게요.' : '알겠습니다. 올리지 않을게요. 고칠 점이 있으면 담당자에게 말씀해 주세요. 영상을 봐 주신 것도 활동으로 기록돼요.');
+  }
   if (act === 'ok' || act === 'fix') {
     if (st.status !== 'confirm') { clear(); return elderSay(elder, '이미 확인한 이야기예요.'); }
     clear();
@@ -3408,23 +3421,29 @@ async function storyFromRoom(room, org, bot, text, ctx) {
 function storyView(org, st, full) {
   const v = { id: st.id, n: st.n, elderId: st.elderId, elderName: st.elderName, at: st.at, prompt: st.prompt, status: st.status, statusName: STORY.STATUS_NAME[st.status] || st.status,
     title: st.draft ? st.draft.title : '', photos: st.photos.length, audio: st.audio.length, audioSec: Math.round(st.audio.reduce((s, a) => s + (a.dur || 0), 0)),
-    people: st.people, needsHelp: !!st.needsHelp, holdReason: st.holdReason || null, facts: st.draft ? STORY.newFacts(st) : [], checks: st.draft ? st.draft.checks.length : 0, fixes: st.fixes.length, confirmedAt: st.confirmedAt || null, review: st.review || null };
+    people: st.people, needsHelp: !!st.needsHelp, holdReason: st.holdReason || null, facts: st.draft ? STORY.newFacts(st) : [], checks: st.draft ? st.draft.checks.length : 0, fixes: st.fixes.length, confirmedAt: st.confirmedAt || null, review: st.review || null,
+    video: st.video ? { n: st.video.n, status: st.video.status, fmt: st.video.fmt, dur: st.video.dur || null, elder: st.video.elder, consent: !!st.video.consent, up: st.video.up, youtube: st.video.youtube || null, youtubeOld: !!st.video.youtubeOld } : null };
   if (!full) return v;
   const mu = (k, i) => `/api/story/media/${st.id}/${k}/${i}`;
   return { ...v, transcript: st.transcript, typed: st.typed || '', sttError: st.sttError || null, draft: st.draft, fixList: st.fixes,
     audioList: st.audio.map((a, i) => ({ url: mu('v', i), dur: a.dur, text: a.text || '', sttError: a.sttError || null })),
     fixAudioList: (st.fixAudio || []).map((a, i) => ({ url: mu('f', i), dur: a.dur })),
     photoList: st.photos.map((p, i) => ({ url: mu('p', i) })), history: st.history || [],
+    videoFull: st.video ? { ...st.video, url: st.video.status === 'ready' ? `/api/story/media/${st.id}/m/0?v=${st.video.n}` : null, log: undefined } : null,
+    subsDraft: st.audio.length ? subsDraft(st) : '', videoMeta: st.draft ? (st.video && st.video.meta) || videoMeta(org, st) : null, edited: !!st.transcriptEdited,
     acts: (org.storyActs || []).filter(a => a.storyId === st.id) };
 }
 async function storyApi(req, res, p, org, user) {
   ensureStory(org);
+  if (p.startsWith('/api/story/youtube/')) return youtubeApi(req, res, p, org, user);
   const qs = new URL(req.url, 'http://x').searchParams;
   const month = /^\d{4}-\d{2}$/.test(qs.get('month') || '') ? qs.get('month') : STORY.monthOf(Date.now());
   if (p === '/api/story' && req.method === 'GET') {
     return json(res, 200, {
       me: { name: user.name, owner: isOwner(user) }, org: org.name, wallet: org.wallet, cost: costOf('story'), costQ: costOf('story_q'),
-      ready: { telegram: !!tgUsername, stt: STT.ready(), ai: AI_READY }, roomHasBot: !!storyRoom(org),
+      ready: { telegram: !!tgUsername, stt: STT.ready(), ai: AI_READY, video: VIDEO_READY }, roomHasBot: !!storyRoom(org),
+      youtube: { ready: YT.ready(), missing: YT.missing, redirect: YT.ready() ? YT.redirect() : null, connected: !!org.youtube, channelTitle: org.youtube ? org.youtube.channelTitle : null, connectedAt: org.youtube ? org.youtube.connectedAt : null, by: org.youtube ? org.youtube.by : null, broken: !!(org.youtube && org.youtube.broken) },
+      templates: VIDEO.TEMPLATES, formats: Object.entries(VIDEO.FORMATS).map(([id, f]) => ({ id, name: f.name })), privacy: YT_PRIVACY,
       elders: org.elders.map(e => ({ id: e.id, name: e.name, memo: e.memo || '', active: e.active !== false, linked: !!e.tgChatId, linkedAt: e.linkedAt || null, code: e.tgChatId ? null : e.code, link: e.tgChatId || !e.code ? null : elderLink(e.code), createdAt: e.createdAt, stories: org.stories.filter(s => s.elderId === e.id).length,
         situation: e.situation || null, questions: e.qset ? { list: e.qset.list, at: e.qset.at, by: e.qset.by, next: e.qset.list.length ? (e.qset.i || 0) % e.qset.list.length : 0, stale: !!(e.situation && e.qset.forAt !== e.situation.at) } : null })),
       stories: org.stories.slice().reverse().slice(0, 300).map(s => storyView(org, s)),
@@ -3485,13 +3504,14 @@ async function storyApi(req, res, p, org, user) {
     save(); emit('story', {}, org.id);
     return json(res, 200, { ok: true, rates: org.storyRates || {}, prompts: org.storyPrompts || [] });
   }
-  m = p.match(/^\/api\/story\/media\/([a-z0-9]+)\/([vpf])\/(\d+)$/);
+  m = p.match(/^\/api\/story\/media\/([a-z0-9]+)\/([vpfm])\/(\d+)$/);
   if (m) {
-    const st = storyById(org, m[1]); const list = st && (m[2] === 'v' ? st.audio : m[2] === 'p' ? st.photos : st.fixAudio || []);
+    const st = storyById(org, m[1]); const list = st && (m[2] === 'v' ? st.audio : m[2] === 'p' ? st.photos : m[2] === 'm' ? (st.video && st.video.status === 'ready' ? [st.video] : []) : st.fixAudio || []);
     const it = list && list[+m[3]]; if (!it) return BAD(res, '없는 파일이에요', 404);
     const fp = path.join(MEDIA_DIR, org.id, st.id, path.basename(it.file));
-    const ext = path.extname(fp).slice(1).toLowerCase(), type = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav' }[ext] || 'audio/ogg';
-    return fs.readFile(fp, (err, data) => { if (err) return BAD(res, '파일이 서버에 없어요', 404); res.writeHead(200, { 'content-type': type, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' }); res.end(data); });
+    const ext = path.extname(fp).slice(1).toLowerCase(), type = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', mp4: 'video/mp4' }[ext] || 'audio/ogg';
+    const dl = qs.get('dl') ? { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`${org.name}_${st.elderName}_이야기${st.n}_v${st.video ? st.video.n : 1}.mp4`)}` } : {};
+    return fs.readFile(fp, (err, data) => { if (err) return BAD(res, '파일이 서버에 없어요', 404); res.writeHead(200, { 'content-type': type, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff', ...dl }); res.end(data); });
   }
   m = p.match(/^\/api\/story\/s\/([a-z0-9]+)$/);
   if (m) {
@@ -3502,7 +3522,7 @@ async function storyApi(req, res, p, org, user) {
     if (b.op === 'transcript') { // 담당자가 듣고 글로 옮기거나 고침 → 받아쓰기 필요·멈춤이면 바로 대본 정리 후 어르신께 확인 요청
       const t = str(b.text, 8000); if (t.length < 10) return BAD(res, '말씀을 10자 이상 적어 주세요');
       if (['approved', 'rejected', 'dropped'].includes(st.status)) return BAD(res, '이미 끝난 이야기예요');
-      st.transcript = t; storyLog(org, st, user.name, '담당자가 받아쓰기를 적음/고침'); save();
+      st.transcript = t; st.transcriptEdited = true; storyLog(org, st, user.name, '담당자가 받아쓰기를 적음/고침'); save();
       if (['needText', 'hold'].includes(st.status)) { startDraft(org, elder, st, user.name).catch(e => console.error(e)); return json(res, 200, { ok: true, drafting: true }); }
       emit('story', {}, org.id); return json(res, 200, { ok: true });
     }
@@ -3527,7 +3547,182 @@ async function storyApi(req, res, p, org, user) {
       if (elder.tgChatId && elder.active !== false) elderSay(elder, `이번 이야기는 영상으로 만들지 않기로 했어요.\n이유: ${note}\n\n들려주신 활동은 그대로 기록돼요. 다음 이야기도 기다릴게요.`, [[B('다음 이야기 하기', 'go')]]);
       return json(res, 200, { ok: true });
     }
+    if (['render', 'sendElder', 'guardian', 'upload'].includes(b.op)) return videoApi(req, res, p, org, user, st, b);
     return BAD(res, '알 수 없는 요청이에요');
+  }
+  return BAD(res, '없는 주소예요', 404);
+}
+
+// ----- 영상 만들기 · 어르신 영상 확인 · YouTube 올리기 -----
+// st.video = { n, status:'queued'|'rendering'|'ready'|'failed', fmt, tpl, photos:[번호], subsText, file, dur, size, at, by, error,
+//              elder:null|'sent'|'ok'|'no', elderAt, consent:{kind:'elder'|'guardian', by, at, note},
+//              up:null|'uploading'|'done'|'failed', upError, youtube:{id,url,privacy,at,by,title} }
+// 영상 파일은 MEDIA_DIR/<기업>/<이야기>/video-<n>.mp4 — 이 서버에서 만들고, 텔레그램(어르신 확인)과 YouTube로만 보냄
+let VIDEO_READY = false;
+VIDEO.available().then(ok => { VIDEO_READY = ok; if (!ok) console.log('영상 만들기: ffmpeg/ffprobe가 없어 꺼 둡니다 (FFMPEG_PATH·FFPROBE_PATH).'); });
+for (const o of S.orgs) for (const st of o.stories || []) if (st.video) { // 서버가 멈추면서 끊긴 작업은 다시 할 수 있게
+  if (['queued', 'rendering'].includes(st.video.status)) { st.video.status = 'failed'; st.video.error = '서버가 다시 시작돼 멈췄어요. 다시 만들어 주세요.'; }
+  if (st.video.up === 'uploading') { st.video.up = 'failed'; st.video.upError = '서버가 다시 시작돼 멈췄어요. 다시 올려 주세요.'; }
+}
+const VIDEO_JOBS = [];
+let videoBusy = false;
+const storyDir = (org, st) => path.join(MEDIA_DIR, org.id, st.id);
+const videoFile = (org, st) => st.video && st.video.file ? path.join(storyDir(org, st), path.basename(st.video.file)) : null;
+// 자막 초안: 텔레그램이 알려 준 길이로 미리 보여 주고, 영상 만들 때 실제 길이로 다시 맞춤
+const subsDraft = st => VIDEO.buildSubs(st, st.audio.map(a => a.dur || 0)).map(x => x.text).join('\n');
+function videoMeta(org, st) {
+  const d = st.draft || { title: '어르신 이야기', summary: [] };
+  return {
+    title: `${d.title} | ${st.elderName} 어르신 이야기`.slice(0, 100),
+    description: [...d.summary.map(x => '· ' + x), '', `들려주신 분: ${st.elderName} 어르신 (본인 목소리)`, `기록: ${org.name}`, '', '목소리와 이야기는 어르신 본인의 것입니다. 받아쓰기·자막·편집에 AI 도구를 썼습니다.'].join('\n'),
+    privacy: 'private',
+  };
+}
+function runVideoQueue() {
+  if (videoBusy || !VIDEO_JOBS.length) return;
+  videoBusy = true;
+  const { org, st } = VIDEO_JOBS.shift();
+  const v = st.video; v.status = 'rendering'; save(); emit('story', {}, org.id);
+  const dir = storyDir(org, st); fs.mkdirSync(dir, { recursive: true });
+  const name = `video-${v.n}.mp4`;
+  VIDEO.render({
+    fmt: v.fmt, tplId: v.tpl, photos: v.photos.map(i => path.join(dir, path.basename(st.photos[i].file))), audio: st.audio.map(a => path.join(dir, path.basename(a.file))),
+    subs: durs => { const base = VIDEO.buildSubs(st, durs); return v.subsText != null ? VIDEO.retime(base, v.subsText, durs.reduce((s, d) => s + d, 0)) : base; },
+    title: (st.draft && st.draft.title) || '어르신 이야기', elderName: st.elderName, orgName: org.name, out: path.join(dir, name), workDir: dir,
+  }).then(r => {
+    if (r.ok) {
+      for (const f of fs.readdirSync(dir)) if (/^video-\d+\.mp4$/.test(f) && f !== name) try { fs.unlinkSync(path.join(dir, f)); } catch (_) {} // 예전 영상은 지움
+      Object.assign(v, { status: 'ready', file: name, dur: r.dur, size: r.size, readyAt: Date.now(), error: null });
+      storyLog(org, st, '영상 만들기', `영상 v${v.n} 완성 (${Math.round(r.dur)}초, ${(r.size / 1048576).toFixed(1)}MB)`);
+      storyNote(org, `${st.elderName} 어르신의 이야기 #${st.n} 영상 v${v.n}을 만들었어요. 「어르신 이야기」 화면에서 보고 어르신께 확인을 받아 주세요.`);
+    } else {
+      Object.assign(v, { status: 'failed', error: r.error }); if (r.log) console.error('영상 만들기 실패', st.id, r.log);
+      storyLog(org, st, '영상 만들기', `실패: ${r.error}`);
+      storyNote(org, `${st.elderName} 어르신의 이야기 #${st.n} 영상을 만들지 못했어요: ${r.error}`);
+    }
+  }).catch(e => { Object.assign(v, { status: 'failed', error: '영상을 만들지 못했어요.' }); console.error(e); })
+    .finally(() => { videoBusy = false; save(); emit('story', {}, org.id); runVideoQueue(); });
+}
+// 어르신께 완성 영상을 텔레그램으로 보내고, 유튜브에 올려도 되는지 버튼으로 받음 (봇이 보낼 수 있는 파일은 50MB까지)
+const TG_VIDEO_MAX = 49 * 1024 * 1024;
+async function tgSendVideoFile(chatId, file, caption, buttons) {
+  if (!TG_TOKEN) return { error: '텔레그램이 연결되지 않았어요.' };
+  try {
+    const buf = fs.readFileSync(file);
+    if (buf.length > TG_VIDEO_MAX) return { error: '영상이 50MB를 넘어 텔레그램으로 보낼 수 없어요. 어르신께 직접 보여 드린 뒤 「보호자·담당자 확인」으로 진행해 주세요.' };
+    const fd = new FormData();
+    fd.append('chat_id', String(chatId)); fd.append('caption', caption.slice(0, 1000)); fd.append('supports_streaming', 'true');
+    if (buttons) fd.append('reply_markup', JSON.stringify({ inline_keyboard: buttons }));
+    fd.append('video', new Blob([buf], { type: 'video/mp4' }), 'story.mp4');
+    const r = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendVideo`, { method: 'POST', body: fd });
+    const j = await r.json();
+    return j.ok ? { ok: true } : { error: `텔레그램으로 보내지 못했어요 (${j.description || r.status})` };
+  } catch (e) { return { error: '텔레그램으로 보내지 못했어요.' }; }
+}
+async function videoUpload(org, st, user, meta) {
+  const v = st.video;
+  v.up = 'uploading'; v.upError = null; save(); emit('story', {}, org.id);
+  const r = await YT.upload(org.youtube.refresh, fs.readFileSync(videoFile(org, st)), meta);
+  if (!r.ok) {
+    v.up = 'failed'; v.upError = r.error; if (r.expired) org.youtube.broken = true;
+    storyLog(org, st, user.name, `유튜브 올리기 실패: ${r.error}`); save(); emit('story', {}, org.id);
+    return storyNote(org, `${st.elderName} 어르신의 이야기 #${st.n}을 유튜브에 올리지 못했어요: ${r.error}`);
+  }
+  if (v.youtube) (st.uploads = st.uploads || []).push(v.youtube);
+  v.up = 'done'; v.youtube = { id: r.id, url: r.url, privacy: r.privacy, at: Date.now(), by: user.name, title: meta.title, channel: org.youtube.channelTitle };
+  KB.append(org.id, 'story', { at: Date.now(), op: 'youtube', storyId: st.id, n: st.n, by: user.name, id: r.id, privacy: r.privacy });
+  storyLog(org, st, user.name, `유튜브에 올림 (${YT_PRIVACY[r.privacy] || r.privacy}): ${r.url}`); save(); emit('story', {}, org.id);
+  storyNote(org, `${st.elderName} 어르신의 이야기 #${st.n}을 유튜브 「${org.youtube.channelTitle}」에 올렸어요 (${YT_PRIVACY[r.privacy] || r.privacy}): ${r.url}`);
+  const elder = org.elders.find(e => e.id === st.elderId);
+  if (elder && elder.tgChatId && elder.active !== false) elderSay(elder, r.privacy === 'private'
+    ? `「${st.draft ? st.draft.title : '이야기'}」 영상을 유튜브에 올렸어요. 지금은 비공개라 담당자만 볼 수 있어요. 공개되면 다시 알려 드릴게요.`
+    : `「${st.draft ? st.draft.title : '이야기'}」 영상이 유튜브에 올라갔어요.\n${r.url}\n들려주셔서 고맙습니다.`);
+}
+const YT_PRIVACY = require('./youtube').PRIVACY;
+if (!S.ytStates) S.ytStates = {}; // OAuth state {token:{orgId,userId,exp}}
+
+async function videoApi(req, res, p, org, user, st, b) {
+  const v = st.video;
+  if (b.op === 'render') {
+    if (!VIDEO_READY) return BAD(res, '서버에 ffmpeg가 없어 영상을 만들 수 없어요');
+    if (st.status !== 'approved') return BAD(res, '「영상 제작으로 넘기기」를 한 이야기만 영상으로 만들 수 있어요');
+    if (!st.audio.length) return BAD(res, '어르신 음성이 없어 영상을 만들 수 없어요');
+    if (v && ['queued', 'rendering'].includes(v.status)) return BAD(res, '영상을 만드는 중이에요');
+    if (v && v.up === 'uploading') return BAD(res, '유튜브에 올리는 중이에요');
+    const photos = [...new Set((Array.isArray(b.photos) ? b.photos : []).map(Number).filter(i => Number.isInteger(i) && st.photos[i]))].slice(0, STORY.MAX_PHOTOS);
+    if (st.people === 'no' && photos.length && b.facesHandled !== true) return BAD(res, '어르신이 사진 속 다른 분의 허락을 못 받았다고 하셨어요. 그 사진을 빼거나, 얼굴을 가린 사진으로 바꾼 뒤 확인에 체크해 주세요');
+    const subsText = typeof b.subs === 'string' && b.subs.trim() && b.subs.trim() !== subsDraft(st).trim() ? b.subs.slice(0, 20000) : null;
+    st.video = { n: (v ? v.n : 0) + 1, status: 'queued', fmt: VIDEO.FORMATS[b.fmt] ? b.fmt : 'landscape', tpl: VIDEO.TEMPLATES.some(t => t.id === b.tpl) ? b.tpl : VIDEO.TEMPLATES[0].id, photos, subsText, at: Date.now(), by: user.name,
+      elder: null, consent: null, up: null, youtube: v && v.youtube ? v.youtube : null, meta: v && v.meta ? v.meta : null };
+    if (v && v.youtube) st.video.youtubeOld = true; // 다시 만든 영상은 새로 확인받고 새로 올려야 함
+    storyLog(org, st, user.name, `영상 v${st.video.n} 만들기 요청 (${VIDEO.FORMATS[st.video.fmt].name}, 사진 ${photos.length}장${subsText != null ? ', 자막 고침' : ''})`);
+    VIDEO_JOBS.push({ org, st }); save(); emit('story', {}, org.id); runVideoQueue();
+    return json(res, 200, { ok: true, n: st.video.n });
+  }
+  if (!v || v.status !== 'ready') return BAD(res, '먼저 영상을 만들어 주세요');
+  const elder = org.elders.find(e => e.id === st.elderId);
+  if (b.op === 'sendElder') {
+    if (!elder || !elder.tgChatId || elder.active === false) return BAD(res, '어르신이 텔레그램에 연결돼 있지 않아요. 직접 보여 드린 뒤 「보호자·담당자 확인」으로 진행해 주세요');
+    const r = await tgSendVideoFile(elder.tgChatId, videoFile(org, st), `「${(st.draft && st.draft.title) || '이야기'}」 영상이 완성됐어요.\n끝까지 보시고, 유튜브에 올려도 되는지 알려 주세요.\n목소리와 사진이 다른 사람들에게 보일 수 있어요.`,
+      [[B('유튜브에 올려도 돼요', 'yok', st.id)], [B('올리지 말아 주세요', 'yno', st.id)]]);
+    if (!r.ok) return BAD(res, r.error);
+    v.elder = 'sent'; v.elderAt = Date.now(); storyLog(org, st, user.name, `영상 v${v.n}을 어르신께 보내 확인 요청`); save(); emit('story', {}, org.id);
+    return json(res, 200, { ok: true });
+  }
+  if (b.op === 'guardian') { // 어르신이 텔레그램을 못 쓸 때: 담당자가 직접 보여 드리고 동의를 받음
+    const note = str(b.note, 200);
+    if (!note) return BAD(res, '누가 언제 어떻게 동의했는지 적어 주세요 (예: 12/7 방문해 함께 보고 어르신 본인 동의)');
+    if (v.elder === 'no') return BAD(res, '어르신이 올리지 말라고 하셨어요. 어르신께 다시 여쭤 텔레그램으로 확인을 받아 주세요');
+    v.consent = { kind: 'guardian', by: user.name, at: Date.now(), note };
+    storyLog(org, st, user.name, `보호자·담당자 확인으로 공개 동의 기록: ${note}`); save(); emit('story', {}, org.id);
+    return json(res, 200, { ok: true });
+  }
+  if (b.op === 'upload') {
+    if (!org.youtube) return BAD(res, '먼저 「설정 → 유튜브 채널 연결」을 해 주세요');
+    if (!YT.ready()) return BAD(res, `서버에 유튜브 연결 설정(${YT.missing})이 없어요`);
+    if (v.elder === 'no') return BAD(res, '어르신이 올리지 말라고 하셨어요');
+    if (v.elder !== 'ok' && !(v.consent && v.consent.kind === 'guardian')) return BAD(res, '어르신의 공개 동의가 없어요. 어르신께 영상을 보내 확인받거나, 직접 보여 드린 뒤 「보호자·담당자 확인」을 기록해 주세요');
+    if (v.up === 'uploading') return BAD(res, '올리는 중이에요');
+    if (v.up === 'done' && !b.again) return BAD(res, '이 영상은 이미 올렸어요');
+    const privacy = YT_PRIVACY[b.privacy] ? b.privacy : 'private';
+    if (privacy === 'public' && !isOwner(user)) return BAD(res, '공개로 올리기는 기업 대표 계정만 할 수 있어요. 비공개나 일부 공개로 올린 뒤 대표가 YouTube에서 공개로 바꿔 주세요', 403);
+    const def = videoMeta(org, st), title = str(b.title, 100) || def.title;
+    const meta = { title, description: typeof b.description === 'string' ? b.description.slice(0, 5000) : def.description, privacy, tags: ['어르신 이야기', st.elderName, org.name].filter(Boolean), madeForKids: false };
+    v.meta = { title: meta.title, description: meta.description, privacy };
+    videoUpload(org, st, user, meta).catch(e => { console.error(e); v.up = 'failed'; v.upError = '올리지 못했어요.'; save(); });
+    return json(res, 200, { ok: true, uploading: true });
+  }
+  return BAD(res, '알 수 없는 요청이에요');
+}
+
+async function youtubeApi(req, res, p, org, user) {
+  const back = (q) => { res.writeHead(302, { location: '/story?' + new URLSearchParams(q) + '#settings' }); res.end(); };
+  if (p === '/api/story/youtube/connect') {
+    if (!isOwner(user)) return back({ yt: 'err', msg: '유튜브 채널 연결은 기업 대표 계정만 할 수 있어요' });
+    if (!YT.ready()) return back({ yt: 'err', msg: `서버에 유튜브 연결 설정(${YT.missing})이 없어요. 운영 기관에 문의해 주세요` });
+    const state = crypto.randomBytes(16).toString('hex');
+    for (const k in S.ytStates) if (S.ytStates[k].exp < Date.now()) delete S.ytStates[k];
+    S.ytStates[state] = { orgId: org.id, userId: user.id, exp: Date.now() + 15 * 6e4 }; save();
+    res.writeHead(302, { location: YT.authUrl(state) }); return res.end();
+  }
+  if (p === '/api/story/youtube/callback') {
+    const qs = new URL(req.url, 'http://x').searchParams, s = S.ytStates[qs.get('state') || ''];
+    delete S.ytStates[qs.get('state') || '']; save();
+    if (!s || s.exp < Date.now() || s.orgId !== org.id || s.userId !== user.id) return back({ yt: 'err', msg: '연결 요청이 만료됐어요. 다시 눌러 주세요' });
+    if (qs.get('error')) return back({ yt: 'err', msg: 'Google에서 연결을 취소했어요' });
+    const r = await YT.exchange(qs.get('code') || '');
+    if (r.error) return back({ yt: 'err', msg: r.error });
+    if (org.youtube && org.youtube.refresh !== r.refresh) YT.revoke(org.youtube.refresh);
+    org.youtube = { refresh: r.refresh, channelId: r.channelId, channelTitle: r.channelTitle, connectedAt: Date.now(), by: user.name };
+    KB.append(org.id, 'story', { at: Date.now(), op: 'youtube-connect', by: user.name, channelId: r.channelId, channelTitle: r.channelTitle });
+    save(); emit('story', {}, org.id);
+    return back({ yt: 'ok' });
+  }
+  if (p === '/api/story/youtube/disconnect' && req.method === 'POST') {
+    if (!isOwner(user)) return BAD(res, '유튜브 채널 연결은 기업 대표 계정만 바꿀 수 있어요', 403);
+    if (org.youtube) { YT.revoke(org.youtube.refresh); KB.append(org.id, 'story', { at: Date.now(), op: 'youtube-disconnect', by: user.name }); }
+    org.youtube = null; save(); emit('story', {}, org.id);
+    return json(res, 200, { ok: true });
   }
   return BAD(res, '없는 주소예요', 404);
 }

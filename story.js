@@ -18,6 +18,7 @@ const ACT_TYPES = [
   { id: 'consent', name: '동의 확인', desc: '사진 속 다른 사람의 허락 여부 답하기' },
   { id: 'confirm', name: '사실 확인', desc: '정리된 대본이 말씀과 맞는지 확인·승인' },
   { id: 'fix', name: '고쳐 말하기', desc: '틀린 부분을 다시 알려 주기 (1번당 1건)' },
+  { id: 'review', name: '영상 확인', desc: '완성 영상을 보고 유튜브에 올려도 되는지 답하기 (영상 1편당 1건)' },
 ];
 const ACT_NAME = Object.fromEntries(ACT_TYPES.map(t => [t.id, t.name]));
 

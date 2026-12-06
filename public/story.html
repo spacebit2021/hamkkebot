@@ -20,7 +20,7 @@ label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute
 .box{background:var(--side);border-radius:14px;padding:14px 16px}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end}.row>label{flex:1;min-width:160px}
 table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mute);font-weight:600}
-.tag{font-size:12px;padding:2px 8px;border-radius:8px;background:var(--side);white-space:nowrap}.tag.need{background:var(--pri);color:var(--pri-ink)}.tag.bad{color:var(--bad);font-weight:700}
+.tag{font-size:12px;padding:2px 8px;border-radius:8px;background:var(--side);white-space:nowrap}.tag.need{background:var(--pri);color:var(--pri-ink)}.tag.ok{color:var(--ok);font-weight:700;text-decoration:none}.tag.bad{color:var(--bad);font-weight:700}
 .warn{color:var(--warn);font-size:14px}.err{color:var(--bad)}.ok{color:var(--ok)}
 .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-top:16px}.tabs button{border:1.5px solid var(--line);background:transparent;border-radius:999px;padding:6px 14px;cursor:pointer}.tabs button[aria-selected=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:760px){.cols{grid-template-columns:1fr}}
@@ -44,12 +44,12 @@ code{background:var(--side);padding:1px 6px;border-radius:6px;word-break:break-a
     <button role="tab" data-tab="stories" aria-selected="true">이야기</button>
     <button role="tab" data-tab="elders" aria-selected="false">어르신</button>
     <button role="tab" data-tab="acts" aria-selected="false">활동 기록</button>
-    <button role="tab" data-tab="settings" aria-selected="false">단가·질문</button>
+    <button role="tab" data-tab="settings" aria-selected="false">설정</button>
   </div>
 
   <section data-panel="stories">
     <h2>이야기</h2>
-    <div class="row" style="margin-bottom:8px"><label style="max-width:240px">보기<select id="filter" class="field"><option value="todo">담당자가 할 일</option><option value="open">어르신과 진행 중</option><option value="all">전체</option></select></label></div>
+    <div class="row" style="margin-bottom:8px"><label style="max-width:240px">보기<select id="filter" class="field"><option value="todo">담당자가 할 일</option><option value="video">영상 작업 (넘긴 이야기)</option><option value="open">어르신과 진행 중</option><option value="all">전체</option></select></label></div>
     <table><thead><tr><th>#</th><th>어르신</th><th>제목·질문</th><th>상태</th><th>자료</th><th>확인할 것</th><th></th></tr></thead><tbody id="stories"></tbody></table>
   </section>
 
@@ -66,12 +66,14 @@ code{background:var(--side);padding:1px 6px;border-radius:6px;word-break:break-a
 
   <section data-panel="acts" hidden>
     <h2>월별 활동 기록</h2>
-    <p class="mute">어르신이 실제로 한 활동만 셉니다. 영상이 나가지 않거나 조회수가 없어도 기록은 그대로 남아요. 금액은 「단가·질문」에서 대표가 정한 단가로 계산하고, 단가가 없는 활동이 있으면 "단가 미정"으로 표시해요.</p>
+    <p class="mute">어르신이 실제로 한 활동만 셉니다. 영상이 나가지 않거나 조회수가 없어도 기록은 그대로 남아요. 금액은 「설정」에서 대표가 정한 단가로 계산하고, 단가가 없는 활동이 있으면 "단가 미정"으로 표시해요.</p>
     <div class="row"><label style="max-width:200px">달<input id="month" type="month" class="field"></label><a class="btn ghost" id="csv" href="#">CSV 내려받기</a></div>
     <table style="margin-top:10px"><thead id="repHead"></thead><tbody id="rep"></tbody></table>
   </section>
 
   <section data-panel="settings" hidden>
+    <h2>유튜브 채널 연결</h2>
+    <div class="box" id="yt"></div>
     <h2>활동 단가 (원, 1건당)</h2>
     <p class="mute">비워 두면 "단가 미정"이에요. 근로 계약·위탁 등 지급 방식과 금액은 기관이 노무 검토 후 정해 주세요. 기업 대표 계정만 바꿀 수 있어요.</p>
     <div class="box"><div class="row" id="rates"></div><div class="row" style="margin-top:10px"><button class="btn" id="saveRates">단가 저장</button></div></div>
@@ -109,17 +111,71 @@ async function load() {
   if (!r.telegram) warn.push('텔레그램 봇이 연결되지 않아 어르신 연결 링크를 만들 수 없어요 (서버 TELEGRAM_BOT_TOKEN).');
   if (!r.stt) warn.push('음성 받아쓰기가 꺼져 있어요. 어르신 음성은 저장되고, 담당자가 듣고 글로 옮겨야 대본을 만들 수 있어요 (서버 STT_PROVIDER).');
   if (!r.ai) warn.push('AI 연결이 없어 대본을 정리할 수 없어요.');
+  if (!r.video) warn.push('서버에 ffmpeg가 없어 영상을 만들 수 없어요 (FFMPEG_PATH·FFPROBE_PATH).');
   if (!S.roomHasBot) warn.push('기업방에 「어르신 이야기 봇」을 넣어 두면 담당자가 할 일을 방에서 알려 드려요.');
   $('#ready').innerHTML = warn.map(w => `<div class="warn">· ${esc(w)}</div>`).join('');
-  renderStories(); renderElders(); renderReport(); renderSettings();
+  renderStories(); renderElders(); renderReport(); renderSettings(); renderYt();
+}
+function videoTag(v) {
+  if (!v) return '';
+  if (v.youtube && !v.youtubeOld) return `<div><a class="tag ok" href="${esc(v.youtube.url)}" target="_blank" rel="noopener">유튜브 (${esc(S.privacy[v.youtube.privacy] || v.youtube.privacy)})</a></div>`;
+  const t = { queued: '영상 대기', rendering: '영상 만드는 중', failed: '영상 실패', ready: v.up === 'uploading' ? '유튜브에 올리는 중' : v.up === 'failed' ? '유튜브 올리기 실패' : v.elder === 'sent' ? '영상: 어르신 답 기다림' : v.elder === 'ok' || v.consent ? '영상: 올려도 됨' : v.elder === 'no' ? '영상: 올리지 말 것' : '영상 완성' }[v.status];
+  return `<div><span class="tag ${v.status === 'failed' || v.up === 'failed' || v.elder === 'no' ? 'bad' : ''}">${esc(t)}</span></div>`;
+}
+function renderYt() {
+  const y = S.youtube, own = S.me.owner;
+  $('#yt').innerHTML = !y.ready ? `<p class="warn">서버에 유튜브 연결 설정(${esc(y.missing)})이 없어요. 운영 기관이 Google Cloud에서 OAuth 클라이언트를 만들어 YT_CLIENT_ID·YT_CLIENT_SECRET·PUBLIC_URL을 넣어야 해요.</p>`
+    : y.connected ? `<p>연결된 채널: <b>${esc(y.channelTitle)}</b> <span class="mute">· ${fmt(y.connectedAt)} ${esc(y.by)}</span>${y.broken ? ' <span class="err">연결이 끊겼어요. 다시 연결해 주세요.</span>' : ''}</p>
+        ${own ? `<div class="row"><a class="btn ghost sm" href="/api/story/youtube/connect">다른 채널로 다시 연결</a><button class="btn ghost sm bad" id="ytOff" style="color:#fff">연결 끊기</button></div>` : '<p class="mute">채널 연결은 기업 대표 계정이 바꿀 수 있어요.</p>'}`
+    : own ? `<p>기관의 유튜브 채널을 연결하면 「이야기 → 영상 작업」에서 바로 올릴 수 있어요.</p><a class="btn" href="/api/story/youtube/connect">유튜브 채널 연결하기</a>` : '<p class="mute">아직 연결된 채널이 없어요. 기업 대표 계정이 연결할 수 있어요.</p>';
+  $('#yt').innerHTML += `<div class="mute" style="margin-top:10px">· YouTube 정책상, 감사(audit)를 통과하지 않은 API 프로젝트로 올린 영상은 <b>비공개로 잠기고 이의 제기로 풀 수 없어요</b>. 공개하려면 운영 기관이 YouTube API 감사를 받거나, 영상(mp4)을 내려받아 YouTube Studio에서 직접 올려 주세요.<br>· 하루에 올릴 수 있는 횟수에 한도가 있어요 (Google Cloud 콘솔 할당량 화면에서 확인).<br>· 공개로 올리기는 대표 계정만 할 수 있어요.</div>`;
+  if ($('#ytOff')) $('#ytOff').onclick = async () => { if (!confirm('유튜브 채널 연결을 끊을까요?')) return; try { await api('/api/story/youtube/disconnect', {}); toast('연결을 끊었어요'); load(); } catch (e) { toast(e.message); } };
+}
+function videoSection(s) {
+  const v = s.videoFull, busy = v && ['queued', 'rendering'].includes(v.status), y = S.youtube;
+  const warn = [];
+  if (s.fixList.length) warn.push('어르신이 고쳐 말한 내용이 있어요. 영상 속 목소리에는 처음 말씀이 그대로 남아 있으니 자막과 설명을 확인해 주세요.');
+  if (s.edited) warn.push('담당자가 고친 받아쓰기로 자막을 만들어서, 자막 시간을 글자 수에 맞춰 나눠요. 말과 조금 어긋날 수 있어요.');
+  if (s.people === 'no') warn.push('어르신이 사진 속 다른 분의 허락을 못 받았다고 하셨어요. 그 사진은 빼고 만들거나, 얼굴을 가린 사진을 쓰세요.');
+  const form = `<div class="box" style="margin-top:6px">
+      <div class="row"><label>형식<select class="field" id="vFmt">${S.formats.map(f => `<option value="${f.id}" ${v && v.fmt === f.id ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select></label>
+      <label>꾸밈<select class="field" id="vTpl">${S.templates.map(t => `<option value="${t.id}" ${v && v.tpl === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></label></div>
+      ${s.photoList.length ? `<p class="mute" style="margin:10px 0 4px">넣을 사진</p><div class="photos">${s.photoList.map((p, i) => `<label style="flex-direction:column;align-items:center"><img src="${p.url}" alt="사진 ${i + 1}" style="max-width:120px;max-height:120px"><span><input type="checkbox" data-vp="${i}" ${(v ? v.photos.includes(i) : s.people !== 'no') ? 'checked' : ''}> ${i + 1}번</span></label>`).join('')}</div>` : '<p class="mute">사진이 없어 꾸밈 배경에 제목을 띄워요.</p>'}
+      ${s.people === 'no' && s.photoList.length ? '<label style="flex-direction:row;gap:8px;color:var(--ink);margin-top:6px"><input type="checkbox" id="vFaces"> 넣는 사진에는 허락받지 못한 분의 얼굴이 없어요 (가렸거나 없음)</label>' : ''}
+      <p class="mute" style="margin:10px 0 4px">자막 (한 줄이 한 화면. 줄 수를 그대로 두면 말하는 시간에 맞춰요)</p>
+      <textarea class="field" id="vSubs" rows="8">${esc(v && v.subsText != null ? v.subsText : s.subsDraft)}</textarea>
+      <div class="row" style="margin-top:8px"><button class="btn" id="vMake" ${busy || !S.ready.video ? 'disabled' : ''}>${v ? '영상 다시 만들기' : '영상 만들기'}</button></div></div>`;
+  let st = '';
+  if (busy) st = `<p class="warn">영상을 만들고 있어요 (v${v.n}). 몇 분 걸릴 수 있어요.</p>`;
+  else if (v && v.status === 'failed') st = `<p class="err">영상을 만들지 못했어요: ${esc(v.error || '')}</p>`;
+  else if (v && v.status === 'ready') {
+    const el = v.elder === 'ok' ? '<span class="ok">어르신이 유튜브에 올려도 된다고 하셨어요.</span>' : v.elder === 'no' ? '<span class="err">어르신이 올리지 말아 달라고 하셨어요.</span>' : v.elder === 'sent' ? '<span class="warn">어르신께 보냈어요. 답을 기다려요.</span>' : v.consent ? '' : '<span class="mute">아직 어르신께 보여 드리지 않았어요.</span>';
+    const m = s.videoMeta || {};
+    st = `<video controls preload="metadata" src="${v.url}" style="width:100%;max-height:480px;background:#000;border-radius:12px;margin-top:8px"></video>
+      <div class="row" style="margin-top:6px"><a class="btn ghost sm" href="${v.url}&dl=1">mp4 내려받기</a><span class="mute">v${v.n} · ${Math.round(v.dur)}초 · ${(v.size / 1048576).toFixed(1)}MB</span></div>
+      <h3>어르신 확인</h3><p>${el}${v.consent && v.consent.kind === 'guardian' ? ` <span class="ok">보호자·담당자 확인: ${esc(v.consent.note)} (${esc(v.consent.by)})</span>` : ''}</p>
+      ${!v.consent && v.elder !== 'no' ? `<div class="row"><button class="btn sm" id="vSend">어르신께 텔레그램으로 보내 확인받기</button></div>
+        <div class="row" style="margin-top:6px"><label>또는 직접 보여 드리고 동의를 받았다면 (누가·언제·어떻게)<input class="field" id="vGuard" maxlength="200" placeholder="예: 12/7 댁에 방문해 함께 보고 어르신 본인 동의"></label><button class="btn ghost sm" id="vGuardOk">보호자·담당자 확인 기록</button></div>` : ''}
+      <h3>유튜브에 올리기</h3>
+      ${v.youtube && !v.youtubeOld ? `<p class="ok">올렸어요: <a href="${esc(v.youtube.url)}" target="_blank" rel="noopener">${esc(v.youtube.url)}</a> (${esc(S.privacy[v.youtube.privacy] || v.youtube.privacy)}, ${fmt(v.youtube.at)} ${esc(v.youtube.by)})</p>` : ''}
+      ${v.up === 'uploading' ? '<p class="warn">유튜브에 올리는 중이에요…</p>' : v.up === 'failed' ? `<p class="err">올리지 못했어요: ${esc(v.upError || '')}</p>` : ''}
+      ${!y.connected ? '<p class="mute">「설정 → 유튜브 채널 연결」을 먼저 해 주세요. mp4를 내려받아 YouTube Studio에서 직접 올려도 돼요.</p>'
+        : v.elder === 'no' ? '' : `<label>제목<input class="field" id="yTitle" maxlength="100" value="${esc(m.title || '')}"></label>
+        <label style="margin-top:6px">설명<textarea class="field" id="yDesc" rows="6">${esc(m.description || '')}</textarea></label>
+        <div class="row" style="margin-top:6px"><label style="max-width:300px">공개 범위<select class="field" id="yPriv">${Object.entries(S.privacy).map(([k, n]) => `<option value="${k}" ${k === (m.privacy || 'private') ? 'selected' : ''} ${k === 'public' && !S.me.owner ? 'disabled' : ''}>${esc(n)}${k === 'public' && !S.me.owner ? ' (대표만)' : ''}</option>`).join('')}</select></label>
+        <button class="btn" id="yUp" ${v.up === 'uploading' || !(v.elder === 'ok' || v.consent) ? 'disabled' : ''}>${v.youtube && !v.youtubeOld ? '한 번 더 올리기' : `「${esc(y.channelTitle)}」에 올리기`}</button></div>
+        ${!(v.elder === 'ok' || v.consent) ? '<p class="mute">어르신의 공개 동의가 있어야 올릴 수 있어요.</p>' : ''}
+        <p class="mute">감사를 통과하지 않은 연결로 올리면 YouTube가 비공개로 잠가요.</p>`}`;
+  }
+  return `<h3>영상</h3>${warn.map(w => `<p class="warn">${esc(w)}</p>`).join('')}${st}${busy ? '' : v && v.status === 'ready' ? `<details style="margin-top:14px"><summary style="cursor:pointer;font-weight:700">영상 다시 만들기 (형식·꾸밈·사진·자막 바꾸기)</summary>${form}<p class="mute">다시 만들면 어르신 동의를 새로 받아야 해요.</p></details>` : form}`;
 }
 function renderStories() {
   const f = $('#filter').value;
-  const list = S.stories.filter(s => f === 'all' || (f === 'todo' ? TODO.includes(s.status) : OPEN.includes(s.status)));
+  const list = S.stories.filter(s => f === 'all' || (f === 'todo' ? TODO.includes(s.status) : f === 'video' ? s.status === 'approved' : OPEN.includes(s.status)));
   $('#stories').innerHTML = list.length ? list.map(s => {
     const flags = [s.facts.length ? `<span class="tag bad">받아쓰기에 없는 숫자 ${esc(s.facts.join(', '))}</span>` : '', s.checks ? `<span class="tag">AI 확인 요청 ${s.checks}</span>` : '', s.people === 'no' ? '<span class="tag bad">사진 속 사람 허락 없음</span>' : '', s.needsHelp ? '<span class="tag bad">직접 연락 필요</span>' : '', s.holdReason ? `<span class="tag bad">${esc(s.holdReason)}</span>` : ''].filter(Boolean).join(' ');
     return `<tr><td>${s.n}</td><td>${esc(s.elderName)}<div class="mute">${fmt(s.at)}</div></td><td>${s.title ? `<b>${esc(s.title)}</b><br>` : ''}<span class="mute">${esc(s.prompt || '(자유 이야기)')}</span></td>
-      <td><span class="tag ${TODO.includes(s.status) ? 'need' : ''}">${esc(s.statusName)}</span></td><td class="mute">음성 ${s.audio}개 (${sec(s.audioSec)})<br>사진 ${s.photos}장${s.fixes ? `<br>고침 ${s.fixes}번` : ''}</td><td>${flags}</td>
+      <td><span class="tag ${TODO.includes(s.status) ? 'need' : ''}">${esc(s.statusName)}</span>${videoTag(s.video)}</td><td class="mute">음성 ${s.audio}개 (${sec(s.audioSec)})<br>사진 ${s.photos}장${s.fixes ? `<br>고침 ${s.fixes}번` : ''}</td><td>${flags}</td>
       <td><button class="btn sm ghost" data-open="${s.id}">열기</button></td></tr>`;
   }).join('') : `<tr><td colspan="7" class="mute">${f === 'todo' ? '담당자가 할 일이 없어요.' : '이야기가 없어요.'}</td></tr>`;
 }
@@ -165,6 +221,7 @@ async function openStory(id) {
       <div class="row" style="margin-top:8px"><button class="btn" id="approve">영상 제작으로 넘기기</button>${s.transcript ? '<button class="btn ghost" id="redraft">대본 다시 정리 (어르신께 다시 확인)</button>' : ''}<button class="btn bad" id="reject">영상으로 만들지 않기</button></div>
       <p class="mute">어르신이 이미 한 활동은 어느 쪽을 골라도 그대로 기록돼요.</p>`
       : ['needText', 'hold'].includes(s.status) ? `<div class="row" style="margin-top:12px">${s.status === 'hold' && s.transcript ? '<button class="btn ghost" id="redraft">다시 정리</button>' : ''}<label>어르신께 전할 이유<input class="field" id="note" maxlength="300"></label><button class="btn bad" id="reject">영상으로 만들지 않기</button></div>` : ''}
+    ${s.status === 'approved' ? videoSection(s) : ''}
     <h3>활동 기록</h3>${s.acts.length ? s.acts.map(a => `<div class="mute">· ${fmt(a.at)} ${esc(S.actTypes.find(t => t.id === a.type)?.name || a.type)}${a.min ? ` ${a.min}분` : ''}${a.count ? ` ${a.count}장` : ''}${a.note ? ` (${esc(a.note)})` : ''}</div>`).join('') : '<p class="mute">없음</p>'}
     <h3>진행 기록</h3>${s.history.map(h => `<div class="mute">· ${fmt(h.at)} ${esc(h.by)} — ${esc(h.what)}</div>`).join('')}`;
   const dlg = $('#dlg'); if (!dlg.open) dlg.showModal();
@@ -174,6 +231,14 @@ async function openStory(id) {
   if ($('#approve')) $('#approve').onclick = () => op({ op: 'approve', note: $('#note').value }, '영상 제작으로 넘겼어요. 어르신께 알렸어요.');
   if ($('#reject')) $('#reject').onclick = () => { if (confirm('영상으로 만들지 않을까요? 이유가 어르신께 전달돼요.')) op({ op: 'reject', note: $('#note').value }, '어르신께 알렸어요.'); };
   if ($('#redraft')) $('#redraft').onclick = () => op({ op: 'redraft' }, '대본을 다시 정리해 어르신께 확인을 요청해요.');
+  const stay = async (b, msg) => { try { await api('/api/story/s/' + id, b); toast(msg); await load(); openStory(id); } catch (e) { toast(e.message); } };
+  if ($('#vMake')) $('#vMake').onclick = () => stay({ op: 'render', fmt: $('#vFmt').value, tpl: $('#vTpl').value, photos: [...document.querySelectorAll('[data-vp]')].filter(x => x.checked).map(x => +x.dataset.vp), facesHandled: !!($('#vFaces') && $('#vFaces').checked), subs: $('#vSubs').value }, '영상 만들기를 시작했어요');
+  if ($('#vSend')) $('#vSend').onclick = () => stay({ op: 'sendElder' }, '어르신께 영상을 보냈어요');
+  if ($('#vGuardOk')) $('#vGuardOk').onclick = () => stay({ op: 'guardian', note: $('#vGuard').value }, '동의를 기록했어요');
+  if ($('#yUp')) $('#yUp').onclick = () => { const pv = $('#yPriv').value; if (pv === 'public' && !confirm('누구나 볼 수 있게 공개로 올릴까요?')) return; stay({ op: 'upload', title: $('#yTitle').value, description: $('#yDesc').value, privacy: pv, again: !!(s.videoFull.youtube && !s.videoFull.youtubeOld) }, '유튜브에 올리기 시작했어요'); };
+  const vf = s.videoFull; // 만드는 중·올리는 중이면 끝날 때까지 새로 고침
+  if (vf && (['queued', 'rendering'].includes(vf.status) || vf.up === 'uploading')) setTimeout(() => { if ($('#dlg').open && $('#dlgBody').dataset.id === id) openStory(id).catch(() => {}); }, 3000);
+  $('#dlgBody').dataset.id = id;
 }
 
 function openSituation(id) {
@@ -222,7 +287,12 @@ $('#saveRates').onclick = async () => {
 };
 $('#savePrompts').onclick = async () => { try { await api('/api/story/settings', { prompts: $('#prompts').value }); toast('질문 목록을 저장했어요'); load(); } catch (e) { toast(e.message); } };
 try { const es = new EventSource('/api/events'); es.addEventListener('story', () => load().catch(() => {})); } catch (_) {}
-load().catch(e => { if (e.message !== 'login') $('#sub').textContent = e.message; });
+load().then(() => {
+  const q = new URLSearchParams(location.search);
+  if (q.get('yt') || location.hash === '#settings') document.querySelector('[data-tab=settings]').click();
+  if (q.get('yt') === 'ok') toast('유튜브 채널을 연결했어요'); else if (q.get('yt') === 'err') toast(q.get('msg') || '연결하지 못했어요');
+  if (q.get('yt')) history.replaceState(null, '', '/story');
+}).catch(e => { if (e.message !== 'login') $('#sub').textContent = e.message; });
 </script>
 </body>
 </html>
