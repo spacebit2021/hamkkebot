@@ -131,6 +131,23 @@ function renderYt() {
   $('#yt').innerHTML += `<div class="mute" style="margin-top:10px">· YouTube 정책상, 감사(audit)를 통과하지 않은 API 프로젝트로 올린 영상은 <b>비공개로 잠기고 이의 제기로 풀 수 없어요</b>. 공개하려면 운영 기관이 YouTube API 감사를 받거나, 영상(mp4)을 내려받아 YouTube Studio에서 직접 올려 주세요.<br>· 하루에 올릴 수 있는 횟수에 한도가 있어요 (Google Cloud 콘솔 할당량 화면에서 확인).<br>· 공개로 올리기는 대표 계정만 할 수 있어요.</div>`;
   if ($('#ytOff')) $('#ytOff').onclick = async () => { if (!confirm('유튜브 채널 연결을 끊을까요?')) return; try { await api('/api/story/youtube/disconnect', {}); toast('연결을 끊었어요'); load(); } catch (e) { toast(e.message); } };
 }
+function sceneSection(s) {
+  const r = S.ready, sc = s.scenes || [];
+  const st = { draft: '아직 안 만듦', generating: '만드는 중… (몇 분 걸려요)', ready: '완성', failed: '실패' };
+  return `<h3>AI 재현 장면 <span class="mute">(선택)</span></h3>
+    <p class="mute">이야기 속 옛 풍경을 AI 영상으로 짧게(6~8초) 만들어 사진 사이에 넣어요. <b>실제 기록 영상이 아니므로</b> 그 장면 동안 화면에 "AI로 재현한 장면 · 실제 기록 영상이 아닙니다"가 붙고, 영상 끝과 유튜브 설명에 안내가 들어가며, 유튜브에는 합성 콘텐츠로 표시돼요. 어르신 본인이나 실제 인물은 재현하지 않아요.</p>
+    ${!r.scene ? `<p class="warn">서버에 AI 장면 설정(${esc(r.sceneMissing)})이 없어 장면을 만들 수는 없어요. 제안과 수정은 할 수 있어요.</p>` : ''}
+    <div class="row"><button class="btn sm ghost" id="scPlan">AI에게 장면 제안받기 (${S.costScenePlan}토큰)</button><button class="btn sm ghost" id="scAdd">직접 추가</button></div>
+    ${sc.map(x => `<div class="box" style="margin-top:8px" data-scene="${x.id}">
+      <div class="row"><label>장면 (한국어, 담당자 확인용)<input class="field" data-sko maxlength="80" value="${esc(x.ko)}"></label>
+        <span class="tag ${x.status === 'failed' ? 'bad' : x.status === 'ready' ? 'ok' : ''}">${esc(st[x.status] || x.status)}</span></div>
+      <details style="margin-top:6px"><summary class="mute" style="cursor:pointer">AI에게 보내는 설명 (영어)</summary><textarea class="field" data-sen rows="3">${esc(x.en)}</textarea><p class="mute">얼굴 클로즈업·실존 인물·글자·대사 금지 문구는 항상 자동으로 붙어요.</p></details>
+      ${x.error ? `<p class="err">${esc(x.error)}</p>` : ''}
+      ${x.url ? `<video controls preload="metadata" src="${x.url}" style="max-width:360px;width:100%;border-radius:10px;margin-top:6px"></video><label style="flex-direction:row;gap:6px;color:var(--ink)"><input type="checkbox" data-vs="${x.id}" checked> 영상에 넣기 (${x.dur}초)</label>` : ''}
+      <div class="row" style="margin-top:6px"><button class="btn sm ghost" data-scsave>저장</button>${x.status !== 'generating' ? `<button class="btn sm" data-scgen ${r.scene ? '' : 'disabled'}>${x.status === 'ready' ? '다시 만들기' : '만들기'} (${S.costScene}토큰)</button><button class="btn sm ghost" data-scdel>지우기</button>` : ''}</div>
+    </div>`).join('')}
+    <div id="scNew"></div>`;
+}
 function videoSection(s) {
   const v = s.videoFull, busy = v && ['queued', 'rendering'].includes(v.status), y = S.youtube;
   const warn = [];
@@ -152,7 +169,7 @@ function videoSection(s) {
     const el = v.elder === 'ok' ? '<span class="ok">어르신이 유튜브에 올려도 된다고 하셨어요.</span>' : v.elder === 'no' ? '<span class="err">어르신이 올리지 말아 달라고 하셨어요.</span>' : v.elder === 'sent' ? '<span class="warn">어르신께 보냈어요. 답을 기다려요.</span>' : v.consent ? '' : '<span class="mute">아직 어르신께 보여 드리지 않았어요.</span>';
     const m = s.videoMeta || {};
     st = `<video controls preload="metadata" src="${v.url}" style="width:100%;max-height:480px;background:#000;border-radius:12px;margin-top:8px"></video>
-      <div class="row" style="margin-top:6px"><a class="btn ghost sm" href="${v.url}&dl=1">mp4 내려받기</a><span class="mute">v${v.n} · ${Math.round(v.dur)}초 · ${(v.size / 1048576).toFixed(1)}MB</span></div>
+      <div class="row" style="margin-top:6px"><a class="btn ghost sm" href="${v.url}&dl=1">mp4 내려받기</a><span class="mute">v${v.n} · ${Math.round(v.dur)}초 · ${(v.size / 1048576).toFixed(1)}MB${v.scenes && v.scenes.length ? ` · AI 재현 장면 ${v.scenes.length}개 (${v.aiSeconds || 0}초, 합성 콘텐츠로 표시)` : ''}</span></div>
       <h3>어르신 확인</h3><p>${el}${v.consent && v.consent.kind === 'guardian' ? ` <span class="ok">보호자·담당자 확인: ${esc(v.consent.note)} (${esc(v.consent.by)})</span>` : ''}</p>
       ${!v.consent && v.elder !== 'no' ? `<div class="row"><button class="btn sm" id="vSend">어르신께 텔레그램으로 보내 확인받기</button></div>
         <div class="row" style="margin-top:6px"><label>또는 직접 보여 드리고 동의를 받았다면 (누가·언제·어떻게)<input class="field" id="vGuard" maxlength="200" placeholder="예: 12/7 댁에 방문해 함께 보고 어르신 본인 동의"></label><button class="btn ghost sm" id="vGuardOk">보호자·담당자 확인 기록</button></div>` : ''}
@@ -167,7 +184,7 @@ function videoSection(s) {
         ${!(v.elder === 'ok' || v.consent) ? '<p class="mute">어르신의 공개 동의가 있어야 올릴 수 있어요.</p>' : ''}
         <p class="mute">감사를 통과하지 않은 연결로 올리면 YouTube가 비공개로 잠가요.</p>`}`;
   }
-  return `<h3>영상</h3>${warn.map(w => `<p class="warn">${esc(w)}</p>`).join('')}${st}${busy ? '' : v && v.status === 'ready' ? `<details style="margin-top:14px"><summary style="cursor:pointer;font-weight:700">영상 다시 만들기 (형식·꾸밈·사진·자막 바꾸기)</summary>${form}<p class="mute">다시 만들면 어르신 동의를 새로 받아야 해요.</p></details>` : form}`;
+  return `<h3>영상</h3>${warn.map(w => `<p class="warn">${esc(w)}</p>`).join('')}${st}${busy ? '' : sceneSection(s)}${busy ? '' : v && v.status === 'ready' ? `<details style="margin-top:14px"><summary style="cursor:pointer;font-weight:700">영상 다시 만들기 (형식·꾸밈·사진·자막 바꾸기)</summary>${form}<p class="mute">다시 만들면 어르신 동의를 새로 받아야 해요.</p></details>` : form}`;
 }
 function renderStories() {
   const f = $('#filter').value;
@@ -232,12 +249,20 @@ async function openStory(id) {
   if ($('#reject')) $('#reject').onclick = () => { if (confirm('영상으로 만들지 않을까요? 이유가 어르신께 전달돼요.')) op({ op: 'reject', note: $('#note').value }, '어르신께 알렸어요.'); };
   if ($('#redraft')) $('#redraft').onclick = () => op({ op: 'redraft' }, '대본을 다시 정리해 어르신께 확인을 요청해요.');
   const stay = async (b, msg) => { try { await api('/api/story/s/' + id, b); toast(msg); await load(); openStory(id); } catch (e) { toast(e.message); } };
-  if ($('#vMake')) $('#vMake').onclick = () => stay({ op: 'render', fmt: $('#vFmt').value, tpl: $('#vTpl').value, photos: [...document.querySelectorAll('[data-vp]')].filter(x => x.checked).map(x => +x.dataset.vp), facesHandled: !!($('#vFaces') && $('#vFaces').checked), subs: $('#vSubs').value }, '영상 만들기를 시작했어요');
+  if ($('#vMake')) $('#vMake').onclick = () => stay({ op: 'render', fmt: $('#vFmt').value, tpl: $('#vTpl').value, photos: [...document.querySelectorAll('[data-vp]')].filter(x => x.checked).map(x => +x.dataset.vp), facesHandled: !!($('#vFaces') && $('#vFaces').checked), subs: $('#vSubs').value, scenes: [...document.querySelectorAll('[data-vs]')].filter(x => x.checked).map(x => x.dataset.vs) }, '영상 만들기를 시작했어요');
+  if ($('#scPlan')) $('#scPlan').onclick = () => stay({ op: 'scenePlan' }, 'AI가 장면을 제안했어요. 읽어 보고 고친 뒤 만들어 주세요');
+  if ($('#scAdd')) $('#scAdd').onclick = () => { $('#scNew').innerHTML = `<div class="box" style="margin-top:8px"><label>장면 (한국어)<input class="field" id="nKo" maxlength="80" placeholder="예: 새벽 시장 골목에 하나둘 불이 켜지는 모습"></label><label style="margin-top:6px">AI에게 보내는 설명 (영어)<textarea class="field" id="nEn" rows="3" placeholder="A narrow traditional Korean market alley before dawn, lamps turning on one by one, slow dolly forward, 1970s film look, soft grain."></textarea></label><div class="row" style="margin-top:6px"><button class="btn sm" id="nSave">추가</button></div></div>`; $('#nSave').onclick = () => stay({ op: 'sceneSave', ko: $('#nKo').value, en: $('#nEn').value }, '장면을 추가했어요'); };
+  document.querySelectorAll('[data-scene]').forEach(box => {
+    const sid = box.dataset.scene, q = sel => box.querySelector(sel);
+    if (q('[data-scsave]')) q('[data-scsave]').onclick = () => stay({ op: 'sceneSave', id: sid, ko: q('[data-sko]').value, en: q('[data-sen]').value }, '장면을 저장했어요');
+    if (q('[data-scgen]')) q('[data-scgen]').onclick = async () => { try { await api('/api/story/s/' + id, { op: 'sceneSave', id: sid, ko: q('[data-sko]').value, en: q('[data-sen]').value }); } catch (e) { return toast(e.message); } stay({ op: 'sceneGen', id: sid, fmt: $('#vFmt') ? $('#vFmt').value : 'landscape' }, 'AI 장면 만들기를 시작했어요. 몇 분 걸려요'); };
+    if (q('[data-scdel]')) q('[data-scdel]').onclick = () => { if (confirm('이 장면을 지울까요?')) stay({ op: 'sceneDelete', id: sid }, '지웠어요'); };
+  });
   if ($('#vSend')) $('#vSend').onclick = () => stay({ op: 'sendElder' }, '어르신께 영상을 보냈어요');
   if ($('#vGuardOk')) $('#vGuardOk').onclick = () => stay({ op: 'guardian', note: $('#vGuard').value }, '동의를 기록했어요');
   if ($('#yUp')) $('#yUp').onclick = () => { const pv = $('#yPriv').value; if (pv === 'public' && !confirm('누구나 볼 수 있게 공개로 올릴까요?')) return; stay({ op: 'upload', title: $('#yTitle').value, description: $('#yDesc').value, privacy: pv, again: !!(s.videoFull.youtube && !s.videoFull.youtubeOld) }, '유튜브에 올리기 시작했어요'); };
   const vf = s.videoFull; // 만드는 중·올리는 중이면 끝날 때까지 새로 고침
-  if (vf && (['queued', 'rendering'].includes(vf.status) || vf.up === 'uploading')) setTimeout(() => { if ($('#dlg').open && $('#dlgBody').dataset.id === id) openStory(id).catch(() => {}); }, 3000);
+  if ((vf && (['queued', 'rendering'].includes(vf.status) || vf.up === 'uploading')) || (s.scenes || []).some(x => x.status === 'generating')) setTimeout(() => { if ($('#dlg').open && $('#dlgBody').dataset.id === id) openStory(id).catch(() => {}); }, 3000);
   $('#dlgBody').dataset.id = id;
 }
 

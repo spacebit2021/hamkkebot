@@ -176,7 +176,7 @@ module.exports = [
     hello: '어르신 이야기 봇입니다. 어르신 등록, 이야기 확인, 월별 활동 기록은 「어르신 이야기」 화면(/story)에서 해요. 이 방에는 어르신이 대본을 확인했을 때와 담당자가 할 일이 생겼을 때 알려 드려요.',
     quick: ['어르신 이야기 현황'],
     cost: 1, // 대본 정리 1번 (고쳐 다시 정리할 때도 1번씩). 받아쓰기·방 안내는 토큰을 쓰지 않음
-    extraCosts: [{ id: 'story_q', name: '어르신 이야기 봇 맞춤 질문 만들기', def: 1 }], // 지금 상황이 바뀔 때·다시 만들 때만
+    extraCosts: [{ id: 'story_q', name: '어르신 이야기 봇 맞춤 질문 만들기', def: 1 }, { id: 'story_scene_plan', name: '어르신 이야기 봇 AI 장면 제안', def: 1 }, { id: 'story_scene', name: '어르신 이야기 봇 AI 장면 만들기 (1개)', def: 10 }], // story_scene은 영상 생성 요금 확인 전 임시 값 // 지금 상황이 바뀔 때·다시 만들 때만
     kind: 'story'
   },
   { id: 'fund', name: '지원사업 코치 봇', short: '지', color: '#2a9d8f', tag: '공모·지원사업 · 사업계획서',

@@ -23,18 +23,22 @@ chk('ffmpeg 명령: H.264 veryfast·AAC·faststart, 자막 경로 이스케이�
 
 const HAS_FF = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
 const FIX = path.join(TMP, 'fx'); fs.mkdirSync(FIX);
-let VOICE = Buffer.from('OggS'), PHOTO = Buffer.from([0xff, 0xd8, 0xff]);
+let VOICE = Buffer.from('OggS'), PHOTO = Buffer.from([0xff, 0xd8, 0xff]), CLIP = Buffer.from('notmp4');
 if (HAS_FF) {
   spawnSync('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=330:duration=4', '-c:a', 'libopus', path.join(FIX, 'v.oga')]);
   spawnSync('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=640x480:d=1', '-frames:v', '1', path.join(FIX, 'p.jpg')]);
-  VOICE = fs.readFileSync(path.join(FIX, 'v.oga')); PHOTO = fs.readFileSync(path.join(FIX, 'p.jpg'));
+  spawnSync('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=s=640x360:r=24:d=3', '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', path.join(FIX, 'c.mp4')]);
+  VOICE = fs.readFileSync(path.join(FIX, 'v.oga')); PHOTO = fs.readFileSync(path.join(FIX, 'p.jpg')); CLIP = fs.readFileSync(path.join(FIX, 'c.mp4'));
 }
 
 // --- 통합 ---
-const queue = [], sent = [], videos = [], ytCalls = []; let waiter = null, mid = 100, quotaFail = false;
+const queue = [], sent = [], videos = [], ytCalls = [], gem = [], plans = []; let waiter = null, mid = 100, quotaFail = false, gemFail = false;
 const hdr = h => ({ get: k => h[k.toLowerCase()] || null });
 global.fetch = async (url, opt = {}) => {
   const u = String(url), ok = (x, h = {}) => ({ ok: true, status: 200, headers: hdr(h), json: async () => x });
+  if (u.includes('/v1/messages') && JSON.parse(opt.body).system.includes('재현 장면')) { plans.push(JSON.parse(opt.body)); return ok({ stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ scenes: [{ ko: '새벽 시장 골목에 불이 켜짐', en: 'A narrow traditional market alley before dawn, lamps turning on, slow dolly, 1970s Korean film look, soft grain.' }, { ko: '좌판 위 채소를 정리하는 손', en: 'Close-up of weathered hands arranging vegetables on a wooden stall at dawn, 1970s film look.' }] }) }] }); }
+  if (u === 'https://gen.example/v1beta/interactions') { const b = JSON.parse(opt.body); gem.push({ body: b, key: opt.headers['x-goog-api-key'] }); return gemFail ? ok({ id: 'i0', status: 'failed' }) : ok({ id: 'int1', status: 'in_progress' }); }
+  if (u === 'https://gen.example/v1beta/interactions/int1') return ok({ id: 'int1', status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'video', mime_type: 'video/mp4', data: CLIP.toString('base64') }] }] });
   if (u.includes('/v1/messages')) return ok({ stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ title: '동부시장 새벽 장사', summary: ['동부시장에서 장사', '새벽 4시에 문을 엶', '단골이 많았음'], script: '저는 동부시장에서 장사를 했어요.', checks: [] }) }] });
   if (u.includes('/v1/audio/transcriptions')) return ok({ text: '동부시장에서 장사를 했어요. 새벽 4시에 문을 열었지요.', segments: [{ start: 0.2, end: 2, text: '동부시장에서 장사를 했어요.' }, { start: 2, end: 3.8, text: '새벽 4시에 문을 열었지요.' }] });
   if (u.includes('/file/bot')) { const b = u.endsWith('.jpg') ? PHOTO : VOICE; return { ok: true, status: 200, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length) }; }
@@ -55,7 +59,7 @@ let uid = 1;
 const pm = (chat, extra) => ({ update_id: uid++, message: { message_id: 10 + uid, chat: { id: chat, type: 'private' }, from: { id: chat, first_name: '순자' }, ...extra } });
 const cb = (chat, data) => ({ update_id: uid++, callback_query: { id: 'cq' + uid, data, from: { id: chat }, message: { message_id: 1, chat: { id: chat, type: 'private' } } } });
 const lastTo = c => sent.filter(s => s.to === c).pop() || {};
-Object.assign(process.env, { ADMIN_PASSWORD: 'adminpass', ANTHROPIC_API_KEY: 'k', PORT: '3993', TELEGRAM_BOT_TOKEN: 'x', PUBLIC_URL: 'http://localhost:3993', STT_PROVIDER: 'openai', STT_BASE_URL: 'http://stt.local', MEDIA_DIR: path.join(TMP, 'media'), YT_CLIENT_ID: 'cid', YT_CLIENT_SECRET: 'csec' });
+Object.assign(process.env, { ADMIN_PASSWORD: 'adminpass', ANTHROPIC_API_KEY: 'k', PORT: '3993', TELEGRAM_BOT_TOKEN: 'x', PUBLIC_URL: 'http://localhost:3993', STT_PROVIDER: 'openai', STT_BASE_URL: 'http://stt.local', MEDIA_DIR: path.join(TMP, 'media'), YT_CLIENT_ID: 'cid', YT_CLIENT_SECRET: 'csec', SCENE_PROVIDER: 'gemini', GEMINI_API_KEY: 'gk', SCENE_BASE_URL: 'https://gen.example/v1beta', SCENE_POLL_MS: '50' });
 require(path.join(__dirname, '..', 'server.js'));
 const http = require('http');
 function mk() { let ck = ''; return (p, bd) => new Promise(res => { const q = http.request('http://localhost:3993' + p, { method: bd ? 'POST' : 'GET', headers: ck ? { cookie: ck } : {} }, rs => { const sc = rs.headers['set-cookie']; if (sc) ck = sc[0].split(';')[0]; const ch = []; rs.on('data', c => ch.push(c)); rs.on('end', () => { const buf = Buffer.concat(ch); let j; try { j = JSON.parse(buf.toString()); } catch (e) { j = buf; } res({ s: rs.statusCode, j, h: rs.headers }); }); }); if (bd) q.write(JSON.stringify(bd)); q.end(); }); }
@@ -156,6 +160,41 @@ async function until(fn, ms = 120000) { const t0 = Date.now(); for (;;) { const 
     r = await M(`/api/story/s/${st.id}`, { op: 'guardian', note: '12/7 방문해 함께 보고 본인 동의' });
     chk('보호자·담당자 확인 기록 → 올리기 가능', r.j.ok && (await M(`/api/story/s/${st.id}`, { op: 'upload', privacy: 'private' })).j.uploading);
     await until(async () => (await M(`/api/story/s/${st.id}`)).j.videoFull.up === 'done', 10000);
+
+    // ===== AI 재현 장면 =====
+    await A(`/api/admin/orgs/${o}/charge`, { amount: 30 });
+    let w0 = (await M('/api/story')).j.wallet;
+    r = await M(`/api/story/s/${st.id}`, { op: 'scenePlan' });
+    det = (await M(`/api/story/s/${st.id}`)).j;
+    chk('AI 장면 제안 2개 (1토큰) — 대본만 근거, 실존 인물·얼굴·병원 장면 금지 규칙', r.j.ok && det.scenes.length === 2 && det.scenes.every(x => x.status === 'draft') && plans[0].messages[0].content.includes('[대본]') && plans[0].system.includes('실제 인물') && plans[0].system.includes('병원') && (await M('/api/story')).j.wallet === w0 - 1);
+    const s1 = det.scenes[0].id;
+    r = await M(`/api/story/s/${st.id}`, { op: 'sceneSave', id: s1, ko: '새벽 시장 골목', en: 'A quiet traditional market alley before dawn, warm lamps, slow push-in, 1970s film grain.' });
+    chk('담당자가 장면 설명 고침', r.j.ok && (await M(`/api/story/s/${st.id}`)).j.scenes[0].ko === '새벽 시장 골목');
+    chk('영어 설명이 너무 짧으면 거부', (await M(`/api/story/s/${st.id}`, { op: 'sceneSave', ko: '짧음', en: 'x' })).s === 400);
+    gemFail = true; w0 = (await M('/api/story')).j.wallet;
+    await M(`/api/story/s/${st.id}`, { op: 'sceneGen', id: s1 });
+    det = await until(async () => { const d = (await M(`/api/story/s/${st.id}`)).j; return d.scenes[0].status !== 'generating' ? d : null; }, 10000);
+    chk('AI가 만들지 않음(안전 기준 등) → 실패 안내, 토큰 돌려줌', det.scenes[0].status === 'failed' && /장면 설명을 바꿔/.test(det.scenes[0].error) && (await M('/api/story')).j.wallet === w0);
+    gemFail = false;
+    r = await M(`/api/story/s/${st.id}`, { op: 'sceneGen', id: s1, fmt: 'landscape' });
+    det = await until(async () => { const d = (await M(`/api/story/s/${st.id}`)).j; return d.scenes[0].status !== 'generating' ? d : null; }, 20000);
+    const g = gem[gem.length - 1];
+    chk('Gemini Omni Flash 요청: API 키 헤더·모델·16:9·안전 문구 자동으로 붙임', g.key === 'gk' && g.body.model === 'gemini-omni-1.1-flash' && g.body.response_format.type === 'video' && g.body.response_format.aspect_ratio === '16:9' && g.body.input.startsWith('A quiet traditional market') && g.body.input.includes('Do not depict real, identifiable people'));
+    chk('진행 중 → 끝날 때까지 확인 → 장면 완성(길이)·10토큰', det.scenes[0].status === 'ready' && det.scenes[0].dur >= 2.5 && (await M('/api/story')).j.wallet === w0 - 10);
+    chk('장면 파일 받기 (다른 기업 불가)', (await M(det.scenes[0].url)).h['content-type'] === 'video/mp4' && (await X(det.scenes[0].url)).s === 404);
+    r = await M(`/api/story/s/${st.id}`, { op: 'render', fmt: 'landscape', photos: [], scenes: [s1, det.scenes[1].id] });
+    det = await until(async () => { const d = (await M(`/api/story/s/${st.id}`)).j; return d.videoFull.status === 'ready' ? d : null; });
+    chk('AI 장면 넣은 영상 (완성된 장면만 1개, AI 구간 초 기록)', det.videoFull.scenes.length === 1 && det.videoFull.aiSeconds > 0 && det.history.some(h => h.what.includes('AI 재현 장면 1개')));
+    await M(`/api/story/s/${st.id}`, { op: 'sendElder' });
+    chk('어르신께 보낼 때 "AI로 만든 재현 장면" 안내', videos[videos.length - 1].caption.includes('AI로 만든 재현 장면'));
+    push(cb(C1, `st|yok|${st.id}`)); await sl(150);
+    await M(`/api/story/s/${st.id}`, { op: 'upload', privacy: 'private', description: '담당자가 쓴 설명' });
+    await until(async () => (await M(`/api/story/s/${st.id}`)).j.videoFull.up === 'done', 10000);
+    const ini = ytCalls.filter(x => x.init).pop().init;
+    chk('유튜브: 합성 콘텐츠로 표시 + 설명에서 AI 안내를 지워도 다시 붙임', ini.status.containsSyntheticMedia === true && ini.snippet.description.includes('담당자가 쓴 설명') && ini.snippet.description.includes('AI로 재현'));
+    chk('실제 목소리·사진만 쓴 앞선 업로드는 합성 아님', ytCalls.filter(x => x.init)[0].init.status.containsSyntheticMedia === false);
+    r = await M(`/api/story/s/${st.id}`, { op: 'sceneDelete', id: s1 });
+    chk('장면 지우기 → 파일도 지움', r.j.ok && !fs.readdirSync(path.join(TMP, 'media', o, st.id)).some(x => x.startsWith('scene-' + s1)));
   }
   // 연결 끊기
   chk('구성원은 연결 끊기 못 함', (await M('/api/story/youtube/disconnect', {})).s === 403);

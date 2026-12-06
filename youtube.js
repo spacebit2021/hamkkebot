@@ -61,8 +61,8 @@ function create(env = process.env) {
     if (t.error) return t;
     const body = {
       snippet: { title: String(meta.title).slice(0, 100), description: String(meta.description || '').slice(0, 5000), tags: (meta.tags || []).slice(0, 15), categoryId: '22', defaultLanguage: 'ko', defaultAudioLanguage: 'ko' },
-      // 목소리·사진은 실제 어르신 것이고 AI로 만든 사람·장면이 없으므로 '변형·합성 콘텐츠'는 아님(false). 다르게 만들면 바꿔야 함
-      status: { privacyStatus: PRIVACY[meta.privacy] ? meta.privacy : 'private', selfDeclaredMadeForKids: !!meta.madeForKids, containsSyntheticMedia: false, embeddable: true },
+      // AI 재현 장면이 들어가면 '사실적인 변형·합성 콘텐츠'로 표시(true). 실제 목소리·사진만 쓴 영상은 false
+      status: { privacyStatus: PRIVACY[meta.privacy] ? meta.privacy : 'private', selfDeclaredMadeForKids: !!meta.madeForKids, containsSyntheticMedia: !!meta.synthetic, embeddable: true },
     };
     try {
       const r1 = await fetch(`${UPLOAD}?uploadType=resumable&part=snippet,status`, { method: 'POST', headers: { authorization: `Bearer ${t.access_token}`, 'content-type': 'application/json; charset=UTF-8', 'x-upload-content-length': String(buf.length), 'x-upload-content-type': 'video/mp4' }, body: JSON.stringify(body) });
