@@ -20,6 +20,7 @@ function config(env = process.env) {
       baseUrl: (env.LLM_BASE_URL || '').replace(/\/$/, '').replace(/\/v1$/, ''),
       model: env.LLM_MODEL || '', apiKey: env.LLM_API_KEY || '',
       timeoutMs: +env.LLM_TIMEOUT_MS || 180000,
+      noThink: /^(1|true|yes|on)$/i.test(env.LLM_NO_THINK || ''),
     };
   }
   return {
@@ -88,6 +89,8 @@ function create(env = process.env, opts = {}) {
       const r = await fetch(`${c.baseUrl}/v1/chat/completions`, {
         method: 'POST', signal: to.signal, headers,
         body: JSON.stringify({ model: c.model, max_tokens: maxTokens, stream: false,
+          // 추론형 모델(Qwen3 등)은 생각에 토큰을 다 써 답이 비어 올 수 있어, LLM_NO_THINK=1이면 생각을 끔
+          ...(c.noThink ? { chat_template_kwargs: { enable_thinking: false }, reasoning_effort: 'none' } : {}),
           messages: [{ role: 'system', content: system }, { role: 'user', content: user }] })
       });
       const j = await r.json().catch(() => ({}));
@@ -95,7 +98,13 @@ function create(env = process.env, opts = {}) {
       const ch = (j.choices || [])[0] || {};
       const text = stripThink(ch.message && ch.message.content);
       const usage = j.usage && Number.isFinite(j.usage.prompt_tokens) ? { in: j.usage.prompt_tokens, out: j.usage.completion_tokens || 0 } : null;
-      if (!text.trim()) { console.error('로컬 LLM 빈 응답', j); return { error: failMsg, usage }; }
+      if (!text.trim()) {
+        // 생각(reasoning)만 하고 끝난 경우 — max_tokens가 모자람. 원인을 로그에 남김
+        const think = ch.message && (ch.message.reasoning_content || '');
+        if (think && ch.finish_reason === 'length') console.error(`로컬 LLM이 생각만 하고 끝났어요 (max_tokens=${maxTokens} 부족). LLM_NO_THINK=1로 생각을 끄거나 모델을 바꿔 주세요.`);
+        else console.error('로컬 LLM 빈 응답', j);
+        return { error: failMsg, usage };
+      }
       return { text, cut: ch.finish_reason === 'length', usage };
     } catch (e) {
       console.error(e);
