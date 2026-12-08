@@ -90,7 +90,7 @@ const assColor = (hex, alpha = 0) => { const h = hex.replace('#', ''); return `&
 const assEsc = t => String(t || '').replace(/\\/g, '＼').replace(/[{}]/g, m => (m === '{' ? '(' : ')')).replace(/\r?\n/g, '\\N');
 const ts = s => { s = Math.max(0, s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = (s % 60).toFixed(2).padStart(5, '0'); return `${h}:${String(m).padStart(2, '0')}:${sec}`; };
 // ranges: [{kind:'photo'|'color'|'ai', start, end}] (본문 0초 기준) — color 구간엔 제목을 띄우고, ai 구간엔 'AI로 재현한 장면' 표시
-function assText({ fmt, tpl, font, title, elderName, orgName, subs, body, hasPhotos, ranges }) {
+function assText({ fmt, tpl, font, title, elderName, orgName, subs, body, hasPhotos, ranges, aiVoice }) {
   ranges = ranges || (hasPhotos ? [{ kind: 'photo', start: 0, end: body }] : [{ kind: 'color', start: 0, end: body }]);
   const hasAi = ranges.some(r => r.kind === 'ai');
   const { w, h } = FORMATS[fmt], tall = fmt === 'shorts';
@@ -117,7 +117,7 @@ function assText({ fmt, tpl, font, title, elderName, orgName, subs, body, hasPho
     ...subs.map(s => `Dialogue: 0,${ts(INTRO + s.start)},${ts(INTRO + Math.max(s.end, s.start + 0.6))},Sub,,0,0,0,,${assEsc(s.text)}`),
     `Dialogue: 0,${ts(INTRO + body)},${ts(end)},Accent,,0,0,0,,{\\fad(300,0)\\pos(${w / 2},${h / 2 - (tall ? 120 : 90)})}들려주신 분  ${assEsc(elderName)} 어르신`,
     `Dialogue: 0,${ts(INTRO + body)},${ts(end)},Title,,0,0,0,,{\\fad(300,0)\\fs${titleSize - 24}\\pos(${w / 2},${h / 2})}${assEsc(orgName)}`,
-    `Dialogue: 0,${ts(INTRO + body)},${ts(end)},Small,,0,0,0,,{\\fad(300,0)\\pos(${w / 2},${h / 2 + (tall ? 150 : 110)})}목소리와 이야기는 어르신 본인의 것입니다.\\N받아쓰기·자막·편집에 AI 도구를 썼습니다.${hasAi ? '\\N일부 장면은 AI로 재현했습니다 (실제 기록 영상 아님).' : ''}`,
+    `Dialogue: 0,${ts(INTRO + body)},${ts(end)},Small,,0,0,0,,{\\fad(300,0)\\pos(${w / 2},${h / 2 + (tall ? 150 : 110)})}${aiVoice ? '이야기는 어르신 본인의 것입니다.\\N장면과 목소리는 AI로 만들었습니다 (실제 기록 영상 아님).' : `목소리와 이야기는 어르신 본인의 것입니다.\\N받아쓰기·자막·편집에 AI 도구를 썼습니다.${hasAi ? '\\N일부 장면은 AI로 재현했습니다 (실제 기록 영상 아님).' : ''}`}`,
   ];
   return lines.join('\n') + '\n';
 }
@@ -194,4 +194,44 @@ async function render(opts, env = process.env) {
   return { ok: true, dur: Math.round((INTRO + body + OUTRO) * 10) / 10, size: fs.statSync(opts.out).size, subs, body, aiSeconds: Math.round(items.filter(i => i.kind === 'ai').reduce((a, b) => a + b.d, 0) * 10) / 10 };
 }
 
-module.exports = { TEMPLATES, FORMATS, INTRO, OUTRO, available, probe, splitSentences, spread, buildSubs, retime, assText, timeline, ffmpegArgs, render };
+// 글로 보낸 이야기: AI 장면(소리 포함)을 차례로 잇고 제목·자막·끝맺음을 넣음
+// opts: { clips:[{ path, sub }], fmt, tplId, title, elderName, orgName, out, workDir }
+async function renderClips(opts, env = process.env) {
+  const c = cfg(env), fmt = FORMATS[opts.fmt] ? opts.fmt : 'landscape', tpl = TEMPLATES.find(t => t.id === opts.tplId) || TEMPLATES[0];
+  const { w, h } = FORMATS[fmt], fps = 30, col = tpl.bg.replace('#', '0x'), clips = [];
+  let body = 0;
+  for (const x of opts.clips) {
+    const d = await probe(x.path, env); if (!d) return { error: 'AI 장면 파일을 읽지 못했어요.' };
+    const a = await run(c.ffprobe, ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', x.path], 30e3);
+    clips.push({ ...x, d, sound: !!String(a.out).trim(), start: body }); body += d;
+  }
+  if (!clips.length) return { error: 'AI 장면이 없어요.' };
+  const subs = clips.flatMap(x => x.sub ? spread(splitSentences(x.sub), x.start + 0.2, x.start + x.d - 0.2) : []);
+  const assFile = path.join(opts.workDir, `subs-${Date.now().toString(36)}.ass`), tmp = opts.out + '.part.mp4';
+  fs.writeFileSync(assFile, assText({ fmt, tpl, font: c.font, title: opts.title, elderName: opts.elderName, orgName: opts.orgName, subs, body, aiVoice: clips.some(x => x.sub), ranges: [{ kind: 'ai', start: 0, end: body }] }));
+  const args = ['-y', '-hide_banner', '-loglevel', 'error'], parts = [], order = [];
+  let n = 0;
+  const card = d => {
+    args.push('-f', 'lavfi', '-i', `color=c=${col}:s=${w}x${h}:d=${d}:r=${fps}`, '-f', 'lavfi', '-t', String(d), '-i', 'anullsrc=r=48000:cl=stereo');
+    parts.push(`[${n}:v]format=yuv420p,setsar=1[v${n}]`, `[${n + 1}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a${n}]`); order.push(n); n += 2;
+  };
+  card(INTRO);
+  for (const x of clips) {
+    const d = x.d.toFixed(3), i = n;
+    args.push('-i', x.path); n++;
+    parts.push(`[${i}:v]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},fps=${fps},tpad=stop_mode=clone:stop_duration=1,trim=duration=${d},setpts=PTS-STARTPTS,format=yuv420p,setsar=1[v${i}]`);
+    let a = i; if (!x.sound) { args.push('-f', 'lavfi', '-t', d, '-i', 'anullsrc=r=48000:cl=stereo'); a = n++; }
+    parts.push(`[${a}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration=${d},asetpts=PTS-STARTPTS[a${i}]`); order.push(i);
+  }
+  card(OUTRO);
+  parts.push(`${order.map(i => `[v${i}][a${i}]`).join('')}concat=n=${order.length}:v=1:a=1[vc][ac]`);
+  parts.push(`[vc]subtitles=filename='${filterPath(assFile)}'${c.fontsDir ? `:fontsdir='${filterPath(c.fontsDir)}'` : ''}[vout]`, '[ac]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[aout]');
+  args.push('-filter_complex', parts.join(';'), '-map', '[vout]', '-map', '[aout]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-r', String(fps), '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-movflags', '+faststart', tmp);
+  const r = await run(c.ffmpeg, args);
+  try { fs.unlinkSync(assFile); } catch (_) {}
+  if (r.code !== 0) { try { fs.unlinkSync(tmp); } catch (_) {} return { error: '장면을 이어 붙이지 못했어요.', log: String(r.err).slice(-1500) }; }
+  fs.renameSync(tmp, opts.out);
+  return { ok: true, dur: Math.round((INTRO + body + OUTRO) * 10) / 10, size: fs.statSync(opts.out).size };
+}
+
+module.exports = { renderClips, TEMPLATES, FORMATS, INTRO, OUTRO, available, probe, splitSentences, spread, buildSubs, retime, assText, timeline, ffmpegArgs, render };

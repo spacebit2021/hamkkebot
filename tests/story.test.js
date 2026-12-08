@@ -78,7 +78,7 @@ const C1 = 5001, C2 = 5002;
   chk('빈 이름 거부', (await M('/api/story/elders', { name: ' ' })).s === 400);
   push(pm(C1, { text: '/start E000000000' })); await sl(80);
   chk('틀린 코드 안내', lastTo(C1).text.includes('연결 코드가 맞지 않아요'));
-  push(pm(C1, { text: `/start ${code1}` })); await sl(100);
+  push(pm(C1, { text: `https://t.me/hbbot?start=${code1}` })); await sl(100);
   let m = lastTo(C1);
   chk('연결 → 환영(늘 보이는 메뉴 버튼) + [이야기 시작] 버튼, 기업방 알림', sent.some(x => x.to === C1 && x.text.includes('김순자님, 반갑습니다') && x.kb && x.kb[0][0].text === '🎤 이야기 하기') && btn(m, '이야기 시작') && (await U('/api/state')).j.rooms[0].msgs.some(x => x.from === 'story' && x.text.includes('김순자 어르신이 텔레그램과 연결')));
   push(cb(C1, btn(m, '이야기 시작'))); await sl(80);
@@ -297,6 +297,50 @@ const C1 = 5001, C2 = 5002;
   push(pm(C5, { text: '/start ' + jcode })); await sl(100);
   chk('새 링크로 바꾸면 예전 링크는 못 씀', r.j.code !== jcode && lastTo(C5).text.includes('쓸 수 없어요'));
   await M('/api/story/join', { op: 'off' });
+  { // 메뉴를 거치지 않고 상황을 적은 경우
+    const mk = async (name, chat) => { const e = (await U('/api/story/elders', { name })).j; push(pm(chat, { text: '/start ' + e.code })); await sl(100); return e.id; };
+    const e7 = await mk('상황짧게', 5007); await mk('상황길게', 5008);
+    push(pm(5007, { text: '안녕하세요' })); await sl(100);
+    chk('인사는 상황으로 보지 않음', !lastTo(5007).text.includes('이렇게 들었어요'));
+    push(pm(5007, { text: '췌장암 투병중' })); await sl(100);
+    chk('상황을 그냥 적어도 되읽고 맞춤 질문을 드릴지 물음', lastTo(5007).text.includes('"췌장암 투병중"') && btn(lastTo(5007), '네, 맞아요'));
+    push(cb(5007, btn(lastTo(5007), '네, 맞아요'))); await sl(150);
+    chk('[네, 맞아요] → 상황 저장', (await U('/api/story')).j.elders.find(x => x.id === e7).situation.text === '췌장암 투병중');
+    const long = '췌장암으로 투병 중이고 매달 항암 치료를 받고 있어요';
+    push(pm(5008, { text: long })); await sl(100);
+    chk('긴 문장도 투병 이야기면 한 번 물음', lastTo(5008).text.includes('이렇게 들었어요'));
+    push(cb(5008, btn(lastTo(5008), '그냥 기본 질문으로'))); await sl(100); push(pm(5008, { text: long })); await sl(100);
+    chk('기본 질문을 고른 뒤 같은 글은 이야기로 받음', lastTo(5008).text.includes('이야기 잘 읽었어요'));
+  }
+  { // 토큰이 없어 맞춤 질문을 못 만든 뒤 충전하면 다음 질문부터 맞춤 질문
+    await A(`/api/admin/orgs/${o}/deduct`, { amount: (await M('/api/story')).j.wallet });
+    const e9 = (await U('/api/story/elders', { name: '충전전' })).j, go = async () => { push(pm(5009, { text: '🎤 이야기 하기' })); await sl(150); return lastTo(5009).text; };
+    push(pm(5009, { text: '/start ' + e9.code })); await sl(100);
+    push(pm(5009, { text: '매달 항암 치료를 받아요' })); await sl(100);
+    push(cb(5009, btn(lastTo(5009), '네, 맞아요'))); await sl(150);
+    chk('토큰 부족 → 기관 질문', /우리 동네 자랑|처음 받은 월급/.test(lastTo(5009).text));
+    await A(`/api/admin/orgs/${o}/charge`, { amount: 5 });
+    chk('충전 뒤 이야기 하기 → 맞춤 질문 (토큰 1개)', (await go()).includes('항암 치료 받으러 가는 날 아침') && (await M('/api/story')).j.wallet === 4);
+    await M(`/api/story/elders/${e9.id}`, { op: 'questions', text: '' });
+    const t9 = await go();
+    chk('담당자가 질문을 비우면 다시 만들지 않음', /우리 동네 자랑|처음 받은 월급/.test(t9) && (await M('/api/story')).j.wallet === 4);
+  }
+  { // 웹 채팅 명령
+    const say = async (text, to) => { await U(`/api/rooms/${r0}/messages`, { text, to }); const ms = (await U('/api/state')).j.rooms.find(x => x.id === r0).msgs; return ms[ms.length - 1]; };
+    const w1 = (await U('/api/story')).j.wallet, n1 = (await U('/api/story')).j.elders.length;
+    let a = await say('/story 등록 최말순 화요일반'), d = (await U('/api/story')).j, el = d.elders.find(x => x.name === '최말순');
+    chk('채팅 /story 등록 → 어르신 등록 + 연결 링크 (토큰 안 씀)', a.from === 'story' && el && el.memo === '화요일반' && a.text.includes(el.link) && d.wallet === w1);
+    a = await say('/story 등록 최말순');
+    chk('채팅 /story 등록: 연결 전인 같은 이름은 다시 만들지 않음', a.text.includes('이미') && (await U('/api/story')).j.elders.length === n1 + 1);
+    chk('채팅 /story 등록: 이름 없으면 안내', (await say('/story 등록')).text.includes('성함') && (await U('/api/story')).j.elders.length === n1 + 1);
+    chk('채팅 /story 목록', (await say('/story 목록')).text.includes('최말순 — 연결 전'));
+    await say('어르신 등록 정복남', 'story');
+    chk('이야기 봇을 고르면 /story 없이도 등록', (await U('/api/story')).j.elders.some(x => x.name === '정복남'));
+    a = await say('/story 모집 켜기'); d = (await U('/api/story')).j;
+    chk('채팅 /story 모집 켜기·끄기', d.join.on && a.text.includes(d.join.link) && (await say('/story 모집 끄기')) && !(await U('/api/story')).j.join.on);
+    chk('채팅 /story → 현황 + 명령 안내, 모르는 명령도 안내', (await say('/story')).text.includes('/story 등록') && (await say('/story 아무거나')).text.includes('모르는 명령'));
+    chk('명령은 텔레그램으로 전달하지 않음', !sent.some(x => /최말순|정복남/.test(x.text || '')));
+  }
   push(pm(C5, { text: '/start ' + r.j.code })); await sl(100);
   chk('끄면 새 링크도 못 씀', lastTo(C5).text.includes('쓸 수 없어요') && !(await M('/api/story')).j.join.on);
   const us = (await U('/api/usage')).j, em = us.members.find(x => x.kind === 'elder' && x.name === '김순자');

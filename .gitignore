@@ -5,3 +5,8 @@ data.json
 portal/portal-data.json
 portal/portal-data.json.tmp
 data-media/
+
+.env.*
+!.env.example
+data-archive/
+data-backups/

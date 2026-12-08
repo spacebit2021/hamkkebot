@@ -171,7 +171,7 @@ async function until(fn, ms = 120000) { const t0 = Date.now(); for (;;) { const 
     let w0 = (await M('/api/story')).j.wallet;
     r = await M(`/api/story/s/${st.id}`, { op: 'scenePlan' });
     det = (await M(`/api/story/s/${st.id}`)).j;
-    chk('AI 장면 제안 2개 (1토큰) — 대본만 근거, 실존 인물·얼굴·병원 장면 금지 규칙', r.j.ok && det.scenes.length === 2 && det.scenes.every(x => x.status === 'draft') && plans[0].messages[0].content.includes('[대본]') && plans[0].system.includes('실제 인물') && plans[0].system.includes('병원') && (await M('/api/story')).j.wallet === w0 - 1);
+    chk('AI 장면 제안 2개 (1토큰) — 대본만 근거, 실제 인물 금지·병원 장면은 존엄하게', r.j.ok && det.scenes.length === 2 && det.scenes.every(x => x.status === 'draft') && plans[0].messages[0].content.includes('[대본]') && plans[0].system.includes('실제 인물') && plans[0].system.includes('병원') && (await M('/api/story')).j.wallet === w0 - 1);
     const s1 = det.scenes[0].id;
     r = await M(`/api/story/s/${st.id}`, { op: 'sceneSave', id: s1, ko: '새벽 시장 골목', en: 'A quiet traditional market alley before dawn, warm lamps, slow push-in, 1970s film grain.' });
     chk('담당자가 장면 설명 고침', r.j.ok && (await M(`/api/story/s/${st.id}`)).j.scenes[0].ko === '새벽 시장 골목');

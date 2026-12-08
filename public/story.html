@@ -137,13 +137,13 @@ function sceneSection(s) {
   const r = S.ready, sc = s.scenes || [];
   const st = { draft: '아직 안 만듦', generating: '만드는 중… (몇 분 걸려요)', ready: '완성', failed: '실패' };
   return `<h3>AI 재현 장면 <span class="mute">(선택)</span></h3>
-    <p class="mute">이야기 속 옛 풍경을 AI 영상으로 짧게(6~8초) 만들어 사진 사이에 넣어요. <b>실제 기록 영상이 아니므로</b> 그 장면 동안 화면에 "AI로 재현한 장면 · 실제 기록 영상이 아닙니다"가 붙고, 영상 끝과 유튜브 설명에 안내가 들어가며, 유튜브에는 합성 콘텐츠로 표시돼요. 어르신 본인이나 실제 인물은 재현하지 않아요.</p>
+    <p class="mute">이야기 속 옛 풍경을 AI 영상으로 짧게(6~8초) 만들어 사진 사이에 넣어요. <b>실제 기록 영상이 아니므로</b> 그 장면 동안 화면에 "AI로 재현한 장면 · 실제 기록 영상이 아닙니다"가 붙고, 영상 끝과 유튜브 설명에 안내가 들어가며, 유튜브에는 합성 콘텐츠로 표시돼요. 나오는 사람은 AI가 만든 가상의 인물이에요.</p>
     ${!r.scene ? `<p class="warn">서버에 AI 장면 설정(${esc(r.sceneMissing)})이 없어 장면을 만들 수는 없어요. 제안과 수정은 할 수 있어요.</p>` : ''}
     <div class="row"><button class="btn sm ghost" id="scPlan">AI에게 장면 제안받기 (${S.costScenePlan}토큰)</button><button class="btn sm ghost" id="scAdd">직접 추가</button></div>
     ${sc.map(x => `<div class="box" style="margin-top:8px" data-scene="${x.id}">
       <div class="row"><label>장면 (한국어, 담당자 확인용)<input class="field" data-sko maxlength="80" value="${esc(x.ko)}"></label>
         <span class="tag ${x.status === 'failed' ? 'bad' : x.status === 'ready' ? 'ok' : ''}">${esc(st[x.status] || x.status)}</span></div>
-      <details style="margin-top:6px"><summary class="mute" style="cursor:pointer">AI에게 보내는 설명 (영어)</summary><textarea class="field" data-sen rows="3">${esc(x.en)}</textarea><p class="mute">얼굴 클로즈업·실존 인물·글자·대사 금지 문구는 항상 자동으로 붙어요.</p></details>
+      <details style="margin-top:6px"><summary class="mute" style="cursor:pointer">AI에게 보내는 설명 (영어)</summary><textarea class="field" data-sen rows="3">${esc(x.en)}</textarea><p class="mute">실존 인물·글자·대사·잔인한 의료 장면 금지 문구는 항상 자동으로 붙어요.</p></details>
       ${x.error ? `<p class="err">${esc(x.error)}</p>` : ''}
       ${x.url ? `<video controls preload="metadata" src="${x.url}" style="max-width:360px;width:100%;border-radius:10px;margin-top:6px"></video><label style="flex-direction:row;gap:6px;color:var(--ink)"><input type="checkbox" data-vs="${x.id}" checked> 영상에 넣기 (${x.dur}초)</label>` : ''}
       <div class="row" style="margin-top:6px"><button class="btn sm ghost" data-scsave>저장</button>${x.status !== 'generating' ? `<button class="btn sm" data-scgen ${r.scene ? '' : 'disabled'}>${x.status === 'ready' ? '다시 만들기' : '만들기'} (${S.costScene}토큰)</button><button class="btn sm ghost" data-scdel>지우기</button>` : ''}</div>
