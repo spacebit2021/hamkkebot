@@ -2,7 +2,7 @@
 // 실제 기록 영상이 아니므로: 영상 화면에 "AI로 재현한 장면" 표시, 아웃트로·설명에 안내, YouTube에는 합성 콘텐츠로 표시.
 //
 // 생성: Google Gemini API의 Gemini Omni Flash (Interactions API, 문서 확인 2026-12)
-//   SCENE_PROVIDER=gemini, GEMINI_API_KEY, SCENE_MODEL(기본 gemini-omni-1.1-flash), SCENE_RESOLUTION(기본 720p)
+//   SCENE_PROVIDER=gemini, GEMINI_API_KEY, SCENE_MODEL(기본 gemini-omni-1.2-flash), SCENE_RESOLUTION(기본 720p)
 //   SCENE_BASE_URL(기본 https://generativelanguage.googleapis.com/v1beta), SCENE_TIMEOUT_MS(기본 600000)
 // 실제 서버와의 연결 시험은 아직 하지 않았음 (가짜 서버로만). 요금은 Google 요금표에서 확인 필요.
 'use strict';
@@ -74,10 +74,14 @@ function segments(script, secs = 0) {
   return out;
 }
 
+// 장면 길이(초): 요금이 초 단위라 문장을 천천히 읽을 만큼만 (1초에 5글자 + 앞뒤 1.5초, 5~12초). 내레이션이 없으면 8초 (영상에 넣는 최대 길이)
+// 모델이 받는 값은 3~15초 정수, 정하지 않으면 10초
+const sceneSecs = say => { const n = String(say || '').replace(/[^가-힣A-Za-z0-9]/g, '').length; return n ? Math.min(12, Math.max(5, Math.ceil(n / 5 + 1.5))) : 8; };
+
 function create(env = process.env, opts = {}) {
   const c = {
     provider: String(env.SCENE_PROVIDER || '').trim().toLowerCase(), key: env.GEMINI_API_KEY || '',
-    model: env.SCENE_MODEL || 'gemini-omni-1.1-flash', resolution: env.SCENE_RESOLUTION || '720p',
+    model: env.SCENE_MODEL || 'gemini-omni-1.2-flash', resolution: env.SCENE_RESOLUTION || '720p',
     base: (env.SCENE_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, ''), timeoutMs: +env.SCENE_TIMEOUT_MS || 600000,
   };
   const miss = !c.provider ? 'SCENE_PROVIDER' : c.provider !== 'gemini' ? 'SCENE_PROVIDER(gemini만 지원)' : !c.key ? 'GEMINI_API_KEY' : '';
@@ -91,9 +95,9 @@ function create(env = process.env, opts = {}) {
     const t0 = Date.now(), deadline = t0 + c.timeoutMs;
     const done = (r) => { report({ ms: Date.now() - t0, ok: !!r.buf }); return r; };
     try {
-      let r = await fetch(`${c.base}/interactions`, { method: 'POST', headers: H, body: JSON.stringify({ model: c.model, input: finalPrompt(enPrompt, say), response_format: { type: 'video', aspect_ratio: aspect === '9:16' ? '9:16' : '16:9', resolution: c.resolution } }) });
+      let r = await fetch(`${c.base}/interactions`, { method: 'POST', headers: H, body: JSON.stringify({ model: c.model, input: finalPrompt(enPrompt, say), response_format: { type: 'video', aspect_ratio: aspect === '9:16' ? '9:16' : '16:9', resolution: c.resolution, duration: `${sceneSecs(say)}s` } }) });
       let j = await r.json().catch(() => ({}));
-      if (!r.ok) return done({ error: errMsg(r.status, j), blocked: isBlocked(r.status, j) });
+      if (!r.ok) return done({ error: errMsg(r.status, j), blocked: isBlocked(r.status, j), refused: true }); // refused: 만들기를 시작하지도 않음 → 하루 장면 수에 세지 않음
       // 바로 끝나지 않으면(진행 중) 끝날 때까지 확인
       while (j && j.status && !['completed', 'failed', 'cancelled'].includes(j.status) && j.id) {
         if (Date.now() > deadline) return done({ error: 'AI 장면 만들기 시간이 초과됐어요.' });
@@ -117,6 +121,7 @@ function create(env = process.env, opts = {}) {
   const isBlocked = (status, j) => status === 400 && /safety|block|policy/i.test(JSON.stringify(j || {}));
   const errMsg = (status, j) => {
     const m = j && j.error && (j.error.status || j.error.message) || '';
+    if (/prepay|credits? (are|is) depleted|insufficient (credit|balance|fund)/i.test(JSON.stringify(j || {}))) return 'Gemini에 충전해 둔 금액을 다 썼어요. Google AI Studio(ai.studio)의 결제 화면에서 충전한 뒤 다시 눌러 주세요.';
     if (status === 429 && /free tier|limit: 0/i.test(JSON.stringify(j || {}))) return 'Gemini 무료 등급에서는 영상을 만들 수 없어요. Google 프로젝트에 결제를 등록해 주세요.';
     if (status === 429) return '요청이 많아 잠시 뒤 다시 해 주세요 (한도).';
     if (isBlocked(status, j)) return 'AI가 이 장면 설명을 안전 기준상 거절했어요. 설명을 바꿔 보세요.';
@@ -125,4 +130,4 @@ function create(env = process.env, opts = {}) {
   return { ready: () => !miss, missing: miss, generate, info: () => ({ provider: c.provider || '끔', model: c.model, resolution: c.resolution }) };
 }
 
-module.exports = { create, segments, planRole, PLAN_ROLE, planInput, parsePlan, cleanScene, finalPrompt, narration, SAFE_TAIL };
+module.exports = { create, sceneSecs, segments, planRole, PLAN_ROLE, planInput, parsePlan, cleanScene, finalPrompt, narration, SAFE_TAIL };

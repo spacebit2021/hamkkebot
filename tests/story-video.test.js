@@ -184,7 +184,7 @@ async function until(fn, ms = 120000) { const t0 = Date.now(); for (;;) { const 
     r = await M(`/api/story/s/${st.id}`, { op: 'sceneGen', id: s1, fmt: 'landscape' });
     det = await until(async () => { const d = (await M(`/api/story/s/${st.id}`)).j; return d.scenes[0].status !== 'generating' ? d : null; }, 20000);
     const g = gem[gem.length - 1];
-    chk('Gemini Omni Flash 요청: API 키 헤더·모델·16:9·안전 문구 자동으로 붙임', g.key === 'gk' && g.body.model === 'gemini-omni-1.1-flash' && g.body.response_format.type === 'video' && g.body.response_format.aspect_ratio === '16:9' && g.body.input.startsWith('A quiet traditional market') && g.body.input.includes('Do not depict real, identifiable people'));
+    chk('Gemini Omni Flash 요청: API 키 헤더·모델·16:9·안전 문구 자동으로 붙임', g.key === 'gk' && g.body.model === 'gemini-omni-1.2-flash' && g.body.response_format.duration === '8s' && g.body.response_format.type === 'video' && g.body.response_format.aspect_ratio === '16:9' && g.body.input.startsWith('A quiet traditional market') && g.body.input.includes('Do not depict real, identifiable people'));
     chk('진행 중 → 끝날 때까지 확인 → 장면 완성(길이)·10토큰', det.scenes[0].status === 'ready' && det.scenes[0].dur >= 2.5 && (await M('/api/story')).j.wallet === w0 - 10);
     chk('장면 파일 받기 (다른 기업 불가)', (await M(det.scenes[0].url)).h['content-type'] === 'video/mp4' && (await X(det.scenes[0].url)).s === 404);
     r = await M(`/api/story/s/${st.id}`, { op: 'render', fmt: 'landscape', photos: [], scenes: [s1, det.scenes[1].id] });

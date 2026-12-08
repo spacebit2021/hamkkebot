@@ -45,6 +45,14 @@ const tell = async () => { msg('옆 사람이 챙겨 주는 마음이 참 고마
   chk('실패하면 어르신께 안내, 장면 토큰은 돌려줌', videos.length === 1 && last().text.includes('영상을 만들지 못했어요') && d.wallet === 86);
   gemFail = false; await tell();
   chk('하루 개수를 넘으면 만들지 않고 평소처럼 담당자 확인', gem === 2 && videos.length === 1 && last().text.includes('담당자가 살펴본 뒤'));
+  { // 이야기 삭제
+    const id = d.stories.find(s => s.n === 1).id, dir = path.join(TMP, 'media', o, id), acts = async () => JSON.stringify((await U('/api/story')).j.report.people.map(p => p.counts));
+    const before = await acts(), had = fs.existsSync(dir), r = await U('/api/story/s/' + id, { op: 'delete' }); d = (await U('/api/story')).j;
+    chk('삭제: 목록과 파일에서 지움, 활동 기록은 남음', r.s === 200 && had && !fs.existsSync(dir) && !d.stories.some(s => s.id === id) && before === await acts() && before.length > 4);
+    chk('지운 이야기를 다시 지우면 404', (await U('/api/story/s/' + id, { op: 'delete' })).s === 404);
+    chk('로그인하지 않으면 지울 수 없음', (await mk()('/api/story/s/' + d.stories[0].id, { op: 'delete' })).s === 401);
+    const g0 = gem; await tell(); chk('지워도 하루 장면 한도는 늘지 않음', gem === g0);
+  }
   { // 실제 ffmpeg로 장면 잇기 (소리 있는 장면 + 없는 장면)
     const { spawnSync } = require('child_process'), V = require(path.join(__dirname, '..', 'video.js')), env = { STORY_FONT: process.env.STORY_FONT };
     if (spawnSync('ffmpeg', ['-version']).status !== 0) console.log('PASS (건너뜀) ffmpeg가 없어 장면 잇기 시험을 건너뜀');

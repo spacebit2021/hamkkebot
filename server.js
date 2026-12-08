@@ -1091,6 +1091,10 @@ async function answerRequest(ex, reqId, accept) {
 }
 async function handleCallback(cq) {
   if (String(cq.data || '').startsWith('st|')) return handleStoryCallback(cq);
+  if (/^at\|(in|out)$/.test(cq.data || '')) { // /attend의 [출근]·[퇴근] 버튼
+    await tg('answerCallbackQuery', { callback_query_id: cq.id });
+    return cq.message && attPrivate({ chat: cq.message.chat, from: cq.from, text: '/' + cq.data.slice(3) });
+  }
   const ex = expertByChat(cq.message && cq.message.chat.id);
   const [kind, id] = String(cq.data || '').split(':');
   let text = '처리할 수 없는 버튼이에요.';
@@ -1302,7 +1306,9 @@ async function handleTelegram(msg) {
   // 어르신 이야기 봇: 연결 코드로 1:1 대화를 묶고, 묶인 어르신의 1:1 대화는 모두 이야기 봇이 받음 (음성·사진 포함)
   if (msg.chat && msg.chat.type === 'private') {
     // "/start 코드", 코드만, 링크를 누르지 않고 글로 붙여 넣은 경우(t.me/봇?start=코드) 모두 받음
-    const cm = String(msg.text || '').trim().match(/^(?:\/start\s+)?(?:(?:https?:\/\/)?t\.me\/\w+\?start=)?([EJ][0-9A-F]{9})$/i), code = cm && cm[1].toUpperCase();
+    const cm = String(msg.text || '').trim().match(/^(?:\/start\s+)?(?:(?:https?:\/\/)?t\.me\/\w+\?start=)?([EJA][0-9A-F]{9})$/i), code = cm && cm[1].toUpperCase();
+    if (code && code[0] === 'A') return attCode(msg, code);
+    if (await attPrivate(msg)) return; // 위치 보내기·출근·퇴근 (어르신으로 연결된 대화에서도)
     if (code) return code[0] === 'E' ? bindElder(msg, code) : joinElder(msg, code);
     const el = elderByChat(msg.chat.id);
     if (el) return handleElder(el.org, el.elder, msg);
@@ -2123,7 +2129,7 @@ async function userApi(req, res, p, sess) {
       costs: Object.fromEntries(COST_ITEMS().map(c => [c.id, costOf(c.id)])),
       sched: org.sched && org.sched.items.length ? { url: schedUrl(org), v: org.sched.v } : null,
       feePct: feePct(), exchangeable: Math.max(0, Math.min(org.exchangeable || 0, org.wallet)), address: ledger.addressOf(org.id), portal: !!CHARGE_PORTAL_URL,
-      boardTabs: boardTabs(org), att: org.att && org.att.ips && org.att.ips.length ? { configured: true, here: ATT.matcher(org.att.ips)(clientIp(req)) } : S.rooms.some(r => r.orgId === org.id && r.bots.includes('attend')) ? { configured: false, here: false } : null, kbCount: ensureKb(org).items.filter(x => !x.deleted).length, members: S.users.filter(u => u.orgId === org.id).length,
+      boardTabs: boardTabs(org), att: org.att && org.att.sites && org.att.sites.length && !(org.att.ips && org.att.ips.length) ? { configured: true, here: false } : org.att && org.att.ips && org.att.ips.length ? { configured: true, here: ATT.matcher(org.att.ips)(clientIp(req)) } : S.rooms.some(r => r.orgId === org.id && r.bots.includes('attend')) ? { configured: false, here: false } : null, kbCount: ensureKb(org).items.filter(x => !x.deleted).length, members: S.users.filter(u => u.orgId === org.id).length,
       talentTab: hasBot(org, 'talent') || S.talents.some(t => (t.orgId === org.id && t.status !== 'draft') || t.picks.some(x => x.orgId === org.id)),
       boardUnread: S.posts.filter(x => x.orgId === org.id && x.unreadAnswer).length,
       todo: org.todo || todoRooms(org).length ? (() => { const td = ensureTodo(org), t = todayKst(), nx = TODO.upcoming(td, t); return { url: todoUrl(org), editUrl: todoEditUrl(org), v: td.v, next: nx, left: SCHED.diffDays(t, nx), days: td.cycle.days, count: td.items.filter(x => x.status === 'active').length }; })() : null
@@ -2267,6 +2273,29 @@ async function userApi(req, res, p, sess) {
       save(); emit('att', {}, org.id); emit('room', {}, org.id);
       return json(res, 200, { ok: true, ips: r.list });
     }
+    if (req.method === 'POST' && qs.get('set') === 'site') { // GPS 사무실 위치: 기업 대표 계정이 정함
+      if (!isOwner(user)) return BAD(res, '사무실 위치는 기업 대표 계정만 정할 수 있어요', 403);
+      const b = await body(req); org.att = org.att || { ips: [], records: [], denied: [] }; const sites = org.att.sites = org.att.sites || [];
+      if (b.op === 'remove') {
+        const s = sites.find(x => x.id === b.id); if (!s) return BAD(res, '없는 위치예요', 404);
+        org.att.sites = sites.filter(x => x !== s); KB.append(org.id, 'att', { at: Date.now(), op: 'site-remove', by: user.name, name: s.name }); save(); emit('att', {}, org.id);
+        return json(res, 200, { ok: true });
+      }
+      const name = str(b.name, 30) || '사무실', radius = ATT.cleanRadius(b.radius);
+      if (sites.length >= ATT.SITE_MAX) return BAD(res, `사무실 위치는 ${ATT.SITE_MAX}곳까지 정할 수 있어요`);
+      if (b.op === 'add') {
+        const c = ATT.parseLatLng(b.latlng); if (!c) return BAD(res, '좌표를 확인해 주세요. 예: 37.5665, 126.9780');
+        addSite(org, { name, radius, ...c }, user.name); return json(res, 200, { ok: true });
+      }
+      if (b.op === 'link') { if (!tgUsername) return BAD(res, '텔레그램 봇이 연결되지 않았어요'); return json(res, 200, { ok: true, link: attLink({ op: 'site', orgId: org.id, userId: user.id, name, radius }) }); }
+      return BAD(res, '알 수 없는 요청이에요');
+    }
+    if (req.method === 'POST' && qs.get('set') === 'tg') { // 내 계정과 텔레그램 연결 (GPS 출퇴근)
+      const b = await body(req);
+      if (b.op === 'unlink') { user.tgUid = null; save(); emit('att', {}, org.id); return json(res, 200, { ok: true }); }
+      if (!tgUsername) return BAD(res, '텔레그램 봇이 연결되지 않았어요');
+      return json(res, 200, { ok: true, link: attLink({ op: 'user', orgId: org.id, userId: user.id }) });
+    }
     if (req.method === 'POST') {
       const b = await body(req);
       if (b.action !== 'in' && b.action !== 'out') return BAD(res, '출근 또는 퇴근을 골라 주세요');
@@ -2280,8 +2309,8 @@ async function userApi(req, res, p, sess) {
     const people = S.users.filter(u => u.orgId === org.id).map(u => ({ key: 'u:' + u.id, name: u.name, kind: 'web' }));
     const today = ATT.dayK(Date.now()), rep = ATT.monthReport(att, month, people);
     const todayList = [...people, ...rep.people.filter(x => !people.some(p => p.key === x.key))].map(pp => { const r = (att.records || []).find(x => x.key === pp.key && x.date === today); return { key: pp.key, name: pp.name, kind: pp.kind, in: r ? r.in.at : null, out: r && r.out ? r.out.at : null }; });
-    return json(res, 200, { owner: isOwner(user), ips: isOwner(user) ? att.ips || [] : undefined, ipCount: (att.ips || []).length, updatedBy: att.updatedBy || '', updatedAt: att.updatedAt || null, configured: !!(att.ips && att.ips.length), here: !!(att.ips && att.ips.length) && ATT.matcher(att.ips)(ip), myIp: ip, memo: att.memo || '', me: todayList.find(x => x.key === 'u:' + user.id), today: todayList, report: rep,
-      denied: (att.denied || []).slice(-30).reverse().map(d => ({ at: d.at, name: d.name, action: d.action, ip: d.ip, via: d.via })) });
+    return json(res, 200, { owner: isOwner(user), ips: isOwner(user) ? att.ips || [] : undefined, ipCount: (att.ips || []).length, updatedBy: att.updatedBy || '', updatedAt: att.updatedAt || null, configured: !!(att.ips && att.ips.length), here: !!(att.ips && att.ips.length) && ATT.matcher(att.ips)(ip), geo: !!(att.sites && att.sites.length), sites: (att.sites || []).map(s => isOwner(user) ? { id: s.id, name: s.name, radius: s.radius, lat: s.lat, lng: s.lng, by: s.by } : { name: s.name, radius: s.radius }), tgBot: tgUsername || null, tgLinked: !!user.tgUid, myIp: ip, memo: att.memo || '', me: todayList.find(x => x.key === 'u:' + user.id), today: todayList, report: rep,
+      denied: (att.denied || []).slice(-30).reverse().map(d => ({ at: d.at, name: d.name, action: d.action, ip: d.ip || `${d.site} ${ATT.distText(d.dist)}`, via: d.via })) });
   }
   // ----- 구성원별 AI 사용량 -----
   if (p === '/api/usage' || p === '/api/usage.csv') {
@@ -3016,7 +3045,15 @@ async function attendFromRoom(room, org, bot, text, ctx) {
     return say(r.msg);
   }
   // 텔레그램은 접속 IP를 알 수 없음 → 본인에게만 1:1로 링크를 보내고, 사무실 네트워크에서 그 링크를 열어 누르게 함
-  if (!org.att || !org.att.ips || !org.att.ips.length) return sayTg('기업 대표가 아직 출퇴근을 인정할 사무실 IP를 정하지 않았어요.');
+  const noDm = () => tgSend(ctx.chatId || room.tgChatId, `${ctx.author}님에게 1:1 메시지를 보낼 수 없어요. 먼저 @${tgUsername} 와(과) 1:1 대화를 열고 /start 를 보낸 뒤, 다시 "${action === 'in' ? '출근' : '퇴근'}"이라고 보내 주세요.`);
+  if (org.att && org.att.sites && org.att.sites.length) { // 사무실 위치를 정해 두었으면 GPS로
+    const lu = userByTg(ctx.tgUid), mine = lu && lu.orgId === org.id;
+    const ok = await askGeo(ctx.tgUid, { op: 'att', orgId: org.id, roomId: room.id, key: mine ? 'u:' + lu.id : 't:' + ctx.tgUid, name: mine ? lu.name : ctx.author, kind: mine ? 'web' : 'telegram', action });
+    if (!ok) return noDm();
+    if (ctx.chatId !== ctx.tgUid) tgSend(ctx.chatId || room.tgChatId, `${ctx.author}님, 1:1 대화에서 「내 위치 보내기」를 눌러 ${action === 'in' ? '출근' : '퇴근'}을 확인해 주세요.`);
+    return;
+  }
+  if (!org.att || !org.att.ips || !org.att.ips.length) return sayTg('기업 대표가 아직 사무실 위치나 IP를 정하지 않았어요. 대표 계정의 「출퇴근 → 기록 보기」에서 정할 수 있어요.');
   const token = crypto.randomBytes(16).toString('hex');
   for (const k in S.attLinks) if (S.attLinks[k].exp < Date.now()) delete S.attLinks[k];
   S.attLinks[token] = { orgId: org.id, roomId: room.id, key: 't:' + ctx.tgUid, name: ctx.author, action, exp: Date.now() + ATT_LINK_MIN * 6e4 };
@@ -3025,7 +3062,93 @@ async function attendFromRoom(room, org, bot, text, ctx) {
   const dm = await tg('sendMessage', { chat_id: ctx.tgUid, text: `${ctx.author}님 ${action === 'in' ? '출근' : '퇴근'} 확인 링크예요 (${ATT_LINK_MIN}분 동안, 본인만).\n사무실 와이파이·유선에 연결한 휴대폰·PC에서 열고 버튼을 눌러 주세요.\n${url}`, disable_web_page_preview: true });
   if (dm && dm.ok) { if (ctx.chatId !== ctx.tgUid) tgSend(ctx.chatId || room.tgChatId, `${ctx.author}님, 1:1 대화로 ${action === 'in' ? '출근' : '퇴근'} 확인 링크를 보냈어요.`); return; }
   delete S.attLinks[token]; save();
-  return tgSend(ctx.chatId || room.tgChatId, `${ctx.author}님에게 1:1 메시지를 보낼 수 없어요. 먼저 @${tgUsername} 와(과) 1:1 대화를 열고 /start 를 보낸 뒤, 다시 "${action === 'in' ? '출근' : '퇴근'}"이라고 보내 주세요.`);
+  return noDm();
+}
+// ----- 텔레그램 GPS 출퇴근 -----
+// 1:1 대화에서 「내 위치 보내기」(request_location) 버튼으로 받은 현재 위치와 사무실까지의 거리로 확인. 외부 접속 주소(PUBLIC_URL)가 없어도 됨
+// S.attCodes = { 코드: { op:'user'|'site', orgId, userId, name, radius, exp } }  S.attGeo = { tgUid: { op:'att'|'site', …, exp } } (위치를 기다리는 중)
+if (!S.attCodes) S.attCodes = {};
+if (!S.attGeo) S.attGeo = {};
+const ATT_GEO_MIN = 5, ATT_CODE_MIN = 30, GEO_BTN = '📍 내 위치 보내기', GEO_CANCEL = '취소';
+const userByTg = uid => uid ? S.users.find(u => u.tgUid === uid) : null;
+function attLink(x) {
+  for (const k in S.attCodes) if (S.attCodes[k].exp < Date.now()) delete S.attCodes[k];
+  const code = 'A' + crypto.randomBytes(5).toString('hex').toUpperCase().slice(0, 9);
+  S.attCodes[code] = { ...x, exp: Date.now() + ATT_CODE_MIN * 6e4 }; save();
+  return `https://t.me/${tgUsername}?start=${code}`;
+}
+function addSite(org, s, by) {
+  org.att = org.att || { ips: [], records: [], denied: [] }; org.att.sites = org.att.sites || [];
+  org.att.sites.push({ id: newId('gs'), name: s.name, lat: s.lat, lng: s.lng, radius: s.radius, at: Date.now(), by });
+  KB.append(org.id, 'att', { at: Date.now(), op: 'site', by, name: s.name, lat: s.lat, lng: s.lng, radius: s.radius });
+  const room = S.rooms.find(x => x.orgId === org.id && x.bots.includes('attend'));
+  if (room) addMsg(room, { from: 'attend', text: `${by}님이 출퇴근할 사무실 위치 「${s.name}」을(를) 정했어요 (${s.radius}m 안). 텔레그램에서 "출근"·"퇴근"이라고 보내고 위치를 보내면 기록돼요.` });
+  save(); emit('att', {}, org.id); emit('room', {}, org.id);
+}
+// 위치 버튼을 치울 때: 어르신으로 연결된 대화면 어르신 메뉴를 되돌림
+const geoDone = (chatId, text) => tg('sendMessage', { chat_id: chatId, text, reply_markup: elderByChat(chatId) ? MENU_KB : { remove_keyboard: true } });
+async function askGeo(uid, x) {
+  S.attGeo[uid] = { ...x, exp: Date.now() + ATT_GEO_MIN * 6e4 }; save();
+  const what = x.op === 'site' ? `「${x.name}」 위치를 정할게요. 지금 사무실에 계실 때` : `${x.name}님 ${x.action === 'in' ? '출근' : '퇴근'} 확인이에요.`;
+  const j = await tg('sendMessage', { chat_id: uid, text: `${what} 아래 「${GEO_BTN}」를 눌러 주세요 (${ATT_GEO_MIN}분 안, 휴대폰에서).${x.op === 'site' ? '' : '\n보낸 위치는 사무실과의 거리를 재는 데만 쓰고, 함께봇에는 거리만 남겨요.'}`,
+    reply_markup: { keyboard: [[{ text: GEO_BTN, request_location: true }], [{ text: GEO_CANCEL }]], resize_keyboard: true, one_time_keyboard: true } });
+  if (j && j.ok) return true;
+  delete S.attGeo[uid]; save(); return false;
+}
+async function attCode(msg, code) {
+  const c = S.attCodes[code], uid = msg.from.id, user = c && userById(c.userId), org = c && orgById(c.orgId);
+  if (!c || c.exp < Date.now() || !user || !org || user.orgId !== org.id) return tgSend(msg.chat.id, '없거나 시간이 지난 링크예요. 웹앱 「출퇴근」에서 다시 눌러 주세요.');
+  if (c.op === 'site' && !isOwner(user)) return tgSend(msg.chat.id, '사무실 위치는 기업 대표 계정만 정할 수 있어요.');
+  delete S.attCodes[code];
+  if (c.op === 'site' && !user.tgUid && !userByTg(uid)) { user.tgUid = uid; save(); emit('att', {}, org.id); } // 대표 본인의 링크이므로 출퇴근 계정도 함께 연결
+  if (c.op === 'site') return askGeo(uid, { op: 'site', orgId: org.id, userId: user.id, name: c.name, radius: c.radius });
+  for (const u of S.users) if (u.tgUid === uid) u.tgUid = null;
+  user.tgUid = uid; save(); emit('att', {}, org.id);
+  return tgSend(msg.chat.id, `${user.name}님(${org.name}) 계정과 연결했어요.\n이제 이 대화에 "출근" 또는 "퇴근"이라고 보내고 위치를 보내면 기록돼요.`);
+}
+// 1:1 대화에서 출퇴근에 해당하는 메시지면 처리하고 true
+async function attPrivate(msg) {
+  const uid = msg.from && msg.from.id, chatId = msg.chat.id, text = String(msg.text || '').trim(), user = userByTg(uid);
+  let g = S.attGeo[uid]; if (g && g.exp < Date.now()) { delete S.attGeo[uid]; save(); g = null; }
+  if (msg.location) {
+    if (!g) { if (!user) return false; await geoDone(chatId, '먼저 "출근" 또는 "퇴근"이라고 보내 주세요. 그다음 위치를 보내면 기록돼요.'); return true; }
+    const l = msg.location, loc = { lat: l.latitude, lng: l.longitude, acc: +l.horizontal_accuracy || 0 };
+    // 전달한 위치·장소(가게 등)·오래된 위치는 지금 있는 곳이 아님
+    if (msg.forward_origin || msg.forward_date || msg.venue || !ATT.okLatLng(loc.lat, loc.lng) || (msg.date && Date.now() / 1000 - msg.date > 120)) { await tgSend(chatId, `지금 위치가 아니에요. 아래 「${GEO_BTN}」 버튼을 눌러 주세요.`); return true; }
+    const org = orgById(g.orgId); if (!org) { delete S.attGeo[uid]; save(); return true; }
+    if (g.op === 'site') {
+      const owner = userById(g.userId);
+      if (!isOwner(owner) || owner.orgId !== org.id || ((org.att || {}).sites || []).length >= ATT.SITE_MAX) { delete S.attGeo[uid]; save(); await geoDone(chatId, '사무실 위치를 정할 수 없어요. 웹앱에서 다시 확인해 주세요.'); return true; }
+      if (loc.acc > 100) { await tgSend(chatId, `위치가 정확하지 않아요 (오차 약 ${ATT.distText(loc.acc)}). 창가나 밖에서 다시 보내 주세요.`); return true; }
+      delete S.attGeo[uid]; addSite(org, { name: g.name, radius: g.radius, lat: loc.lat, lng: loc.lng }, `${owner.name} (대표)`);
+      await geoDone(chatId, `「${g.name}」 위치를 정했어요. 여기서 ${g.radius}m 안에서만 출근·퇴근이 기록돼요.${owner.tgUid === uid ? `\n이 텔레그램은 ${owner.name}님 계정과 연결돼 있어요. "출근"이나 /attend 를 보내면 돼요.` : ''}`); return true;
+    }
+    const r = ATT.actGeo(org.att, { key: g.key, name: g.name, kind: g.kind }, g.action, loc);
+    if (r.where) KB.append(org.id, 'att', { at: Date.now(), op: r.ok ? g.action : 'denied', action: g.action, key: g.key, name: g.name, ...r.where, via: 'telegram-gps', ok: r.ok, already: !!r.already, rec: r.rec ? ATT.view(r.rec) : undefined });
+    if (r.code === 'acc' || r.code === 'far') { save(); emit('att', {}, org.id); await tgSend(chatId, r.msg); return true; } // 시간 안에는 다시 보낼 수 있음
+    delete S.attGeo[uid]; save(); emit('att', {}, org.id);
+    if (r.ok && !r.already) {
+      const room = S.rooms.find(x => x.id === g.roomId && x.orgId === org.id) || S.rooms.find(x => x.orgId === org.id && x.bots.includes('attend'));
+      if (room) { addMsg(room, { from: 'attend', text: r.msg }); if (room.tgChatId && room.tgChatId !== chatId) tgSend(room.tgChatId, `[출퇴근 봇]\n${r.msg}`); }
+    }
+    await geoDone(chatId, r.msg + (r.ok && r.where && !r.already ? `\n(${r.where.site}에서 약 ${ATT.distText(r.where.dist)})` : '')); return true;
+  }
+  if (g && text === GEO_CANCEL) { delete S.attGeo[uid]; save(); await geoDone(chatId, '취소했어요.'); return true; }
+  if (g && text.replace(/\s/g, '') === GEO_BTN.replace(/\s/g, '')) { await tgSend(chatId, '이 기기에서는 위치를 보낼 수 없어요. 휴대폰 텔레그램에서 눌러 주세요.'); return true; }
+  // "/attend", "/attend 출근", "/in", "출근" — 어르신으로 연결된 대화에서도 이야기 봇보다 먼저 받음
+  const cm = text.match(/^\/(attend|in|out)(?:@\w+)?(?:\s+([\s\S]*))?$/i), cmd = cm && cm[1].toLowerCase();
+  const action = cmd === 'in' || cmd === 'out' ? cmd : ATT.actionOf(cmd ? cm[2] : text);
+  if ((!action && !cmd) || roomByChat(chatId)) return false;
+  const org = user && orgById(user.orgId);
+  if (!org) { await tgSend(chatId, '출퇴근을 쓰려면 함께봇 계정과 이 텔레그램을 한 번 연결해야 해요.\n컴퓨터에서 함께봇에 로그인 → 「출퇴근」 상자의 [텔레그램 연결] → 나온 링크를 열고 「시작」을 눌러 주세요.\n회사 단톡이 함께봇과 연결돼 있으면 단톡에 "출근"이라고 보내도 돼요.'); return true; }
+  if (!org.att || !org.att.sites || !org.att.sites.length) { await tgSend(chatId, '기업 대표가 아직 사무실 위치를 정하지 않았어요. 대표 계정의 「출퇴근 → 기록 보기」에서 정할 수 있어요.'); return true; }
+  if (!action) {
+    const rec = (org.att.records || []).find(x => x.key === 'u:' + user.id && x.date === ATT.dayK(Date.now()));
+    await tg('sendMessage', { chat_id: chatId, text: `${user.name}님 (${org.name})\n${rec ? `오늘 출근 ${ATT.hm(rec.in.at)}${rec.out ? ` · 퇴근 ${ATT.hm(rec.out.at)}` : ''}` : '오늘 출근 기록이 없어요.'}`, reply_markup: { inline_keyboard: [[{ text: '출근', callback_data: 'at|in' }, { text: '퇴근', callback_data: 'at|out' }]] } });
+    return true;
+  }
+  await askGeo(uid, { op: 'att', orgId: org.id, roomId: null, key: 'u:' + user.id, name: user.name, kind: 'web', action });
+  return true;
 }
 function attLinkPage(l, msg, done) {
   const e = DOC.escapeHtml, o = orgById(l.orgId), word = l.action === 'in' ? '출근' : '퇴근';
@@ -3057,6 +3180,7 @@ async function handleAttLink(req, res, token) {
 // 활동(경험 제공·자료 제공·동의 확인·사실 확인·고쳐 말하기)은 영상이 나가든 말든 그대로 기록돼 보상 근거가 된다.
 // 음성·사진 파일은 MEDIA_DIR(기본 data-media/<기업>/<이야기>/)에 저장 — 백업(BACKUP_*)에는 들어가지 않음
 const MEDIA_DIR = process.env.MEDIA_DIR || DATA_FILE.replace(/\.json$/i, '') + '-media';
+const AUTO_RUN = new Map(); // storyId → 만드는 중인 AI 영상 미리보기 Promise (메모리)
 const STT_JOBS = new Map(); // storyId → 진행 중인 받아쓰기 Promise (메모리)
 const ensureStory = org => { org.elders = org.elders || []; org.stories = org.stories || []; org.storyActs = org.storyActs || []; org.storySeq = org.storySeq || 0; return org; };
 function elderByChat(chatId) { for (const o of S.orgs) for (const e of o.elders || []) if (e.tgChatId === chatId) return { org: o, elder: e }; return null; }
@@ -3475,7 +3599,7 @@ async function handleStoryCallback(cq) {
   if (act === 'vw') { // 어르신이 자기 영상을 다시 보기 (답을 기다리는 중이면 버튼도 다시)
     const v = st.video;
     if (!v || v.status !== 'ready') return elderSay(elder, '영상이 아직 없어요.');
-    const r = await tgSendVideoFile(elder.tgChatId, videoFile(org, st), `#${st.n} 「${(st.draft && st.draft.title) || '이야기'}」 영상이에요.${v.scenes && v.scenes.length ? '\n일부 장면은 AI로 만든 재현 장면이에요.' : ''}${v.elder === 'sent' ? '\n유튜브에 올려도 되는지 알려 주세요.' : ''}`, v.elder === 'sent' ? [[B('유튜브에 올려도 돼요', 'yok', st.id)], [B('올리지 말아 주세요', 'yno', st.id)]] : null);
+    const r = await tgSendVideoFile(elder.tgChatId, videoFile(org, st), `#${st.n} 「${(st.draft && st.draft.title) || '이야기'}」 영상이에요.${v.aiVoice ? '\n장면과 목소리는 AI로 만들었어요.' : v.scenes && v.scenes.length ? '\n일부 장면은 AI로 만든 재현 장면이에요.' : ''}${v.elder === 'sent' ? '\n유튜브에 올려도 되는지 알려 주세요.' : ''}`, v.elder === 'sent' ? [[B('유튜브에 올려도 돼요', 'yok', st.id)], [B('올리지 말아 주세요', 'yno', st.id)]] : null);
     return r.ok ? null : elderSay(elder, '영상을 보내지 못했어요. 담당자에게 말씀해 주세요.');
   }
   if (act === 'full') return st.draft ? elderSay(elder, `「${st.draft.title}」\n\n${st.draft.script}`, st.status === 'confirm' ? [[B('맞아요', 'ok', st.id)], [B('고칠 게 있어요', 'fix', st.id)]] : null) : null;
@@ -3518,7 +3642,7 @@ async function handleStoryCallback(cq) {
     if (autoN) {
       st.autoScene = Date.now(); st.autoSceneN = autoN; save();
       await elderSay(elder, '확인해 주셔서 고맙습니다. 이야기에 어울리는 짧은 영상을 AI로 만들고 있어요. ' + `${Math.ceil(autoN / 3) * 2}~${Math.ceil(autoN / 3) * 3}분쯤 걸려요.`);
-      autoScene(org, elder, st, autoN, auto.segs); // 기다리지 않음 — 그동안 다른 메시지도 받아야 함
+      AUTO_RUN.set(st.id, autoScene(org, elder, st, autoN, auto.segs).finally(() => AUTO_RUN.delete(st.id))); // 기다리지 않음 — 그동안 다른 메시지도 받아야 함
       return;
     }
     return elderSay(elder, '확인해 주셔서 고맙습니다. 담당자가 살펴본 뒤 영상으로 만들어요.\n\n다음 이야기도 기다릴게요.', [[B('다음 이야기 하기', 'go')]]);
@@ -3716,8 +3840,9 @@ async function storyApi(req, res, p, org, user) {
       if (st.status !== 'review') return BAD(res, '어르신이 확인한 이야기만 넘길 수 있어요');
       st.status = 'approved'; st.review = { by: user.name, at: Date.now(), note };
       storyLog(org, st, user.name, `영상 제작으로 넘김${note ? ': ' + note : ''}`); save(); emit('story', {}, org.id);
-      if (elder.tgChatId && elder.active !== false) elderSay(elder, `「${st.draft ? st.draft.title : '이야기'}」 이야기를 담당자가 확인했어요. 영상으로 만들게요. 고맙습니다.`);
-      return json(res, 200, { ok: true });
+      const film = AUTO_SCENE ? startFilm(org, st, user) : {};
+      if (elder.tgChatId && elder.active !== false) elderSay(elder, `「${st.draft ? st.draft.title : '이야기'}」 이야기를 담당자가 확인했어요. 영상으로 만들게요. 고맙습니다.${film.ok ? '\n다 만들면 여기로 보내 드릴게요.' : ''}`);
+      return json(res, 200, { ok: true, film: !!film.ok, why: film.error || null });
     }
     if (b.op === 'reject') {
       if (['approved', 'rejected', 'dropped'].includes(st.status)) return BAD(res, '이미 끝난 이야기예요');
@@ -3726,6 +3851,25 @@ async function storyApi(req, res, p, org, user) {
       storyLog(org, st, user.name, `영상으로 만들지 않음: ${note}`); save(); emit('story', {}, org.id);
       if (elder.tgChatId && elder.active !== false) elderSay(elder, `이번 이야기는 영상으로 만들지 않기로 했어요.\n이유: ${note}\n\n들려주신 활동은 그대로 기록돼요. 다음 이야기도 기다릴게요.`, [[B('다음 이야기 하기', 'go')]]);
       return json(res, 200, { ok: true });
+    }
+    if (b.op === 'delete') { // 이야기와 음성·사진·영상 파일을 지움. 활동 기록(보상 근거)은 남김
+      const v = st.video;
+      if (st.status === 'drafting' || STT_JOBS.has(st.id)) return BAD(res, '받아쓰기나 대본을 정리하는 중이에요. 끝난 뒤 지워 주세요');
+      if (AUTO_RUN.has(st.id) || (st.scenes || []).some(x => x.status === 'generating') || (v && (['queued', 'rendering'].includes(v.status) || v.up === 'uploading'))) return BAD(res, '영상을 만들거나 올리는 중이에요. 끝난 뒤 지워 주세요');
+      try { fs.rmSync(storyDir(org, st), { recursive: true, force: true }); } catch (e) { console.error('이야기 파일 삭제 실패', st.id, e.message); return BAD(res, '파일을 지우지 못했어요. 잠시 뒤 다시 해 주세요', 500); }
+      if (st.autoScene) { // 지워도 오늘 만든 장면 수는 하루 한도에 그대로 셈
+        addSceneUse(org, STORY.dayOf(st.autoScene), st.autoSceneN ?? 1);
+      }
+      storyLog(org, st, user.name, '이야기 삭제');
+      org.stories = org.stories.filter(x => x !== st);
+      for (const e of org.elders) if (e.cur === st.id) e.cur = null;
+      save(); emit('story', {}, org.id);
+      return json(res, 200, { ok: true });
+    }
+    if (b.op === 'film') {
+      if (st.status !== 'approved') return BAD(res, '「영상 제작으로 넘기기」를 한 이야기만 영상으로 만들 수 있어요');
+      const f = startFilm(org, st, user);
+      return f.ok ? json(res, 200, { ok: true, film: true }) : BAD(res, f.error);
     }
     if (['render', 'sendElder', 'guardian', 'upload'].includes(b.op)) return videoApi(req, res, p, org, user, st, b);
     if (['scenePlan', 'sceneSave', 'sceneDelete', 'sceneGen'].includes(b.op)) return sceneApi(req, res, org, user, st, b);
@@ -3753,10 +3897,10 @@ const videoFile = (org, st) => st.video && st.video.file ? path.join(storyDir(or
 // 자막 초안: 텔레그램이 알려 준 길이로 미리 보여 주고, 영상 만들 때 실제 길이로 다시 맞춤
 const subsDraft = st => VIDEO.buildSubs(st, st.audio.map(a => a.dur || 0)).map(x => x.text).join('\n');
 function videoMeta(org, st, ai = !!(st.video && st.video.scenes && st.video.scenes.length)) {
-  const d = st.draft || { title: '어르신 이야기', summary: [] };
+  const d = st.draft || { title: '어르신 이야기', summary: [] }, voice = !!(st.video && st.video.aiVoice);
   return {
     title: `${d.title} | ${st.elderName} 어르신 이야기`.slice(0, 100),
-    description: [...d.summary.map(x => '· ' + x), '', `들려주신 분: ${st.elderName} 어르신 (본인 목소리)`, `기록: ${org.name}`, '', '목소리와 이야기는 어르신 본인의 것입니다. 받아쓰기·자막·편집에 AI 도구를 썼습니다.', ...(ai ? ['일부 장면은 AI로 재현한 것으로, 실제 기록 영상이 아닙니다 (화면에 "AI로 재현한 장면" 표시).'] : [])].join('\n'),
+    description: [...d.summary.map(x => '· ' + x), '', `들려주신 분: ${st.elderName} 어르신${voice ? '' : ' (본인 목소리)'}`, `기록: ${org.name}`, '', voice ? '이야기는 어르신 본인의 것입니다. 장면과 목소리는 AI로 재현한 것으로, 실제 기록 영상이 아닙니다.' : '목소리와 이야기는 어르신 본인의 것입니다. 받아쓰기·자막·편집에 AI 도구를 썼습니다.', ...(ai && !voice ? ['일부 장면은 AI로 재현한 것으로, 실제 기록 영상이 아닙니다 (화면에 "AI로 재현한 장면" 표시).'] : [])].join('\n'),
     privacy: 'private',
   };
 }
@@ -3824,6 +3968,16 @@ async function videoUpload(org, st, user, meta) {
 const YT_PRIVACY = require('./youtube').PRIVACY;
 if (!S.ytStates) S.ytStates = {}; // OAuth state {token:{orgId,userId,exp}}
 
+async function sendVideoToElder(org, st, by) {
+  const v = st.video, elder = org.elders.find(e => e.id === st.elderId);
+  if (!elder || !elder.tgChatId || elder.active === false) return { error: '어르신이 텔레그램에 연결돼 있지 않아요. 직접 보여 드린 뒤 「보호자·담당자 확인」으로 진행해 주세요' };
+  v.elder = 'sent'; // 보내자마자 버튼을 눌러도 받도록 먼저 표시
+  const r = await tgSendVideoFile(elder.tgChatId, videoFile(org, st), `「${(st.draft && st.draft.title) || '이야기'}」 영상이 완성됐어요.\n끝까지 보시고, 유튜브에 올려도 되는지 알려 주세요.\n${v.aiVoice ? '성함과 이야기가' : '목소리와 사진이'} 다른 사람들에게 보일 수 있어요.${v.aiVoice ? '\n\n장면과 목소리는 AI로 만들었어요. 실제 기록 영상이 아니라는 표시가 화면에 나와요.' : v.scenes && v.scenes.length ? `\n\n영상 중 ${v.scenes.length}개 장면은 AI로 만든 재현 장면이에요. 실제 옛날 영상이 아니라는 표시가 화면에 나와요.` : ''}`,
+    [[B('유튜브에 올려도 돼요', 'yok', st.id)], [B('올리지 말아 주세요', 'yno', st.id)]]);
+  if (!r.ok) { v.elder = null; save(); return r; }
+  v.elderAt = v.elderAt || Date.now(); storyLog(org, st, by, `영상 v${v.n}을 어르신께 보내 확인 요청`); save(); emit('story', {}, org.id);
+  return { ok: true };
+}
 async function videoApi(req, res, p, org, user, st, b) {
   const v = st.video;
   if (b.op === 'render') {
@@ -3844,14 +3998,9 @@ async function videoApi(req, res, p, org, user, st, b) {
     return json(res, 200, { ok: true, n: st.video.n });
   }
   if (!v || v.status !== 'ready') return BAD(res, '먼저 영상을 만들어 주세요');
-  const elder = org.elders.find(e => e.id === st.elderId);
   if (b.op === 'sendElder') {
-    if (!elder || !elder.tgChatId || elder.active === false) return BAD(res, '어르신이 텔레그램에 연결돼 있지 않아요. 직접 보여 드린 뒤 「보호자·담당자 확인」으로 진행해 주세요');
-    const r = await tgSendVideoFile(elder.tgChatId, videoFile(org, st), `「${(st.draft && st.draft.title) || '이야기'}」 영상이 완성됐어요.\n끝까지 보시고, 유튜브에 올려도 되는지 알려 주세요.\n목소리와 사진이 다른 사람들에게 보일 수 있어요.${v.scenes && v.scenes.length ? `\n\n영상 중 ${v.scenes.length}개 장면은 AI로 만든 재현 장면이에요. 실제 옛날 영상이 아니라는 표시가 화면에 나와요.` : ''}`,
-      [[B('유튜브에 올려도 돼요', 'yok', st.id)], [B('올리지 말아 주세요', 'yno', st.id)]]);
-    if (!r.ok) return BAD(res, r.error);
-    v.elder = 'sent'; v.elderAt = Date.now(); storyLog(org, st, user.name, `영상 v${v.n}을 어르신께 보내 확인 요청`); save(); emit('story', {}, org.id);
-    return json(res, 200, { ok: true });
+    const r = await sendVideoToElder(org, st, user.name);
+    return r.ok ? json(res, 200, { ok: true }) : BAD(res, r.error);
   }
   if (b.op === 'guardian') { // 어르신이 텔레그램을 못 쓸 때: 담당자가 직접 보여 드리고 동의를 받음
     const note = str(b.note, 200);
@@ -3873,7 +4022,7 @@ async function videoApi(req, res, p, org, user, st, b) {
     const def = videoMeta(org, st), title = str(b.title, 100) || def.title;
     const synthetic = !!(v.scenes && v.scenes.length);
     let description = typeof b.description === 'string' ? b.description.slice(0, 5000) : def.description;
-    if (synthetic && !/AI로 재현/.test(description)) description = (description + '\n일부 장면은 AI로 재현한 것으로, 실제 기록 영상이 아닙니다.').slice(0, 5000); // 담당자가 지워도 다시 붙임
+    if (synthetic && !/AI로 재현/.test(description)) description = (description + '\n일부 장면은 AI로 재현한 것으로, 실제 기록 영상이 아닙니다.' + (v.aiVoice ? ' 목소리도 AI로 만들었습니다.' : '')).slice(0, 5000); // 담당자가 지워도 다시 붙임
     const meta = { title, description, privacy, tags: ['어르신 이야기', st.elderName, org.name].filter(Boolean), madeForKids: false, synthetic };
     v.meta = { title: meta.title, description: meta.description, privacy };
     videoUpload(org, st, user, meta).catch(e => { console.error(e); v.up = 'failed'; v.upError = '올리지 못했어요.'; save(); });
@@ -3919,7 +4068,7 @@ async function sceneApi(req, res, org, user, st, b) {
     if (!SCENES.ready()) return BAD(res, `서버에 AI 장면 설정(${SCENES.missing})이 없어요`);
     if (sc.status === 'generating') return BAD(res, '만드는 중이에요');
     if (org.stories.reduce((n, s2) => n + (s2.scenes || []).filter(y => y.status === 'generating').length, 0) >= 2) return BAD(res, '한 번에 두 장면까지 만들 수 있어요. 끝난 뒤 다시 눌러 주세요');
-    const g = startScene(org, st, sc, b.fmt === 'shorts' ? '9:16' : '16:9', ctx, user.name);
+    const g = startScene(org, st, sc, b.fmt === 'shorts' && !sc.film ? '9:16' : '16:9', ctx, user.name, sc.film && !st.audio.length ? sc.say : '');
     if (g.error) return BAD(res, g.error);
     return json(res, 200, { ok: true, generating: true });
   }
@@ -3941,7 +4090,7 @@ async function planScenes(org, st, ctx, by, segs = null) {
   if (r.error) return r;
   st.scenes = st.scenes.filter(x => x.status !== 'draft'); // 아직 안 만든 제안은 새 제안으로 바꿈
   if (want) r.list.forEach((x, i) => { x.say = segs[i]; });
-  for (const x of r.list) if (want || st.scenes.length < SCENE_MAX) st.scenes.push({ id: newId('sc'), ko: x.ko, en: x.en, say: x.say || '', status: 'draft', at: Date.now(), by: 'AI 제안' });
+  for (const x of r.list) if (want || st.scenes.length < SCENE_MAX) st.scenes.push({ id: newId('sc'), ko: x.ko, en: x.en, say: x.say || '', ...(want ? { film: true } : {}), status: 'draft', at: Date.now(), by: 'AI 제안' });
   storyLog(org, st, by, `AI 재현 장면 제안 ${r.list.length}개`); save(); emit('story', {}, org.id);
   return r;
 }
@@ -3950,11 +4099,11 @@ async function planScenes(org, st, ctx, by, segs = null) {
 function startScene(org, st, sc, aspect, ctx, by, say = '') {
     const cost = costOf('story_scene');
     if (!reserveTokens(org, cost)) return { error: `AI 장면 1개에 ${cost}토큰이 들어요. 잔액(${org.wallet}토큰)이 부족해요` };
-    sc.status = 'generating'; sc.error = null; sc.blocked = false; save(); emit('story', {}, org.id);
+    sc.status = 'generating'; sc.error = null; sc.blocked = false; sc.refused = false; save(); emit('story', {}, org.id);
     const en = sc.en;
     const done = ACT.run(ctx, () => SCENES.generate(en, aspect, say)).then(async r => {
       if (!st.scenes.includes(sc)) return refundTokens(org, cost);
-      if (!r.buf) { refundTokens(org, cost); Object.assign(sc, { status: 'failed', error: r.error, blocked: !!r.blocked }); storyLog(org, st, by, `AI 장면 실패: ${r.error}`); return; }
+      if (!r.buf) { refundTokens(org, cost); Object.assign(sc, { status: 'failed', error: r.error, blocked: !!r.blocked, refused: !!r.refused }); storyLog(org, st, by, `AI 장면 실패: ${r.error}`); return; }
       const dir = storyDir(org, st); fs.mkdirSync(dir, { recursive: true });
       const name = `scene-${sc.id}-${Date.now().toString(36)}.mp4`, fp = path.join(dir, name);
       fs.writeFileSync(fp, r.buf);
@@ -3975,21 +4124,102 @@ function startScene(org, st, sc, aspect, ctx, by, say = '') {
 // 영상 생성은 실제 요금이 들어 하루 장면 수를 제한 (STORY_AUTO_SCENE_DAILY, 기본 10 · 서버 전체)
 const AUTO_LEN = /^auto$/i.test((process.env.STORY_AUTO_SCENE || '').trim());
 const AUTO_SCENE = AUTO_LEN ? 1 : Math.max(0, Math.min(3, Math.floor(+process.env.STORY_AUTO_SCENE || 0))), AUTO_SCENE_DAILY = Math.max(0, process.env.STORY_AUTO_SCENE_DAILY ? +process.env.STORY_AUTO_SCENE_DAILY || 0 : 10);
+// 하루 장면 수: [맞아요] 미리보기는 이야기(st.autoScene)에, 담당자가 만든 영상과 지운 이야기의 몫은 org.autoSceneGone에 셈
+function addSceneUse(org, day, n) {
+  const g = org.autoSceneGone;
+  if (!g || g.day < day) org.autoSceneGone = { day, n: Math.max(0, n) }; else if (g.day === day) g.n = Math.max(0, g.n + n);
+}
+function scenesLeft() {
+  const day = STORY.dayOf(Date.now());
+  return Math.max(0, AUTO_SCENE_DAILY - S.orgs.reduce((n, o) => n + (o.autoSceneGone && o.autoSceneGone.day === day ? o.autoSceneGone.n : 0) + (o.stories || []).reduce((m, x) => m + (x.autoScene && STORY.dayOf(x.autoScene) === day ? x.autoSceneN ?? 1 : 0), 0), 0));
+}
+const storySegs = st => SCENE.segments(st.draft.script, st.audio.length ? st.audio.reduce((n, a) => n + (a.dur || 0), 0) || 1 : 0);
+// 장면 n개(+ 기획)를 만들 수 없으면 그 이유
+function sceneShort(org, n, plan) {
+  const left = scenesLeft(), need = (plan ? costOf('story_scene_plan') : 0) + n * costOf('story_scene');
+  if (n > left) return `장면 ${n}개가 필요한데 오늘 남은 장면은 ${left}개예요 (하루 ${AUTO_SCENE_DAILY}개)`;
+  ensureFunds(org, need);
+  return org.wallet < need ? `장면 ${n}개에 ${need}토큰이 필요한데 잔액이 ${org.wallet}토큰이에요` : '';
+}
 // 지금 만들 장면 수 { n, segs, why } (n이 0이면 자동으로 만들지 않음)
 // auto: 하루 한도나 토큰이 모자라면 이야기를 자르지 않고 아예 만들지 않음 (why = 담당자에게 알릴 이유)
 function autoSceneN(org, st) {
   if (!AUTO_SCENE || !AI_READY || !SCENES.ready() || st.autoScene) return { n: 0 }; // 이야기 1편에 한 번만
-  const day = STORY.dayOf(Date.now());
-  const used = S.orgs.reduce((n, o) => n + (o.stories || []).reduce((m, x) => m + (x.autoScene && STORY.dayOf(x.autoScene) === day ? x.autoSceneN || 1 : 0), 0), 0);
-  const left = Math.max(0, AUTO_SCENE_DAILY - used);
-  if (!AUTO_LEN || !VIDEO_READY) return { n: Math.min(VIDEO_READY ? AUTO_SCENE : 1, left) };
-  const segs = SCENE.segments(st.draft.script, st.audio.length ? st.audio.reduce((n, a) => n + (a.dur || 0), 0) || 1 : 0), n = segs.length;
+  if (!AUTO_LEN || !VIDEO_READY) return { n: Math.min(VIDEO_READY ? AUTO_SCENE : 1, scenesLeft()) };
+  const segs = storySegs(st), n = segs.length;
   if (!n) return { n: 0, why: '영상에 넣을 문장이 없어요' };
-  if (n > left) return { n: 0, why: `장면 ${n}개가 필요한데 오늘 남은 장면은 ${left}개예요 (하루 ${AUTO_SCENE_DAILY}개)` };
-  const need = costOf('story_scene_plan') + n * costOf('story_scene');
-  ensureFunds(org, need);
-  if (org.wallet < need) return { n: 0, why: `장면 ${n}개에 ${need}토큰이 필요한데 잔액이 ${org.wallet}토큰이에요` };
-  return { n, segs };
+  const why = sceneShort(org, n, true);
+  return why ? { n: 0, why } : { n, segs };
+}
+// 장면 여러 개 만들기. 많아도 한 번에 3개씩만
+async function genScenes(org, st, list, ctx, by, sayOf) {
+  const jobs = [], todo = [...list];
+  await Promise.all([0, 1, 2].map(async () => { while (todo.length) { const sc = todo.shift(), g = startScene(org, st, sc, '16:9', ctx, by, sayOf(sc)); jobs.push(g); await g.done; } }));
+  return jobs;
+}
+
+// ----- 「영상 제작으로 넘기기」 → 이야기 전체를 영상으로 만들어 화면에 두고 어르신께 텔레그램으로 보냄 -----
+// 이미 만든 장면(문장이 같고 film 표시가 있는 것)은 다시 쓰고, 없거나 실패한 장면만 만듦
+function filmPlan(org, st) {
+  if (!VIDEO_READY) return { error: '서버에 ffmpeg가 없어 영상을 만들 수 없어요' };
+  if (!AI_READY || !SCENES.ready()) return { error: `서버에 AI 장면 설정(${SCENES.missing || 'AI 연결'})이 없어 영상을 만들 수 없어요` };
+  if (!st.draft) return { error: '대본이 없어요' };
+  let segs = storySegs(st); if (AUTO_SCENE && !AUTO_LEN) segs = segs.slice(0, AUTO_SCENE);
+  if (!segs.length) return { error: '영상에 넣을 문장이 없어요' };
+  const taken = new Set(), have = segs.map(s => { const x = (st.scenes || []).filter(y => y.film && y.say === s && !taken.has(y)).sort((a, b) => (b.status === 'ready') - (a.status === 'ready'))[0]; if (x) taken.add(x); return x; });
+  const plan = have.some(x => !x), make = plan ? segs.length : have.filter(x => x.status !== 'ready').length;
+  const why = make ? sceneShort(org, make, plan) : '';
+  return why ? { error: why } : { segs, list: plan ? null : have, make };
+}
+function startFilm(org, st, user) {
+  const v = st.video;
+  if (v && ['queued', 'rendering'].includes(v.status)) return { error: '영상을 만드는 중이에요' };
+  if (v && v.up === 'uploading') return { error: '유튜브에 올리는 중이에요' };
+  const waiting = AUTO_RUN.get(st.id); // [맞아요] 미리보기를 만드는 중이면 끝난 뒤 그 장면을 씀
+  if (!waiting) {
+    if ((st.scenes || []).some(x => x.status === 'generating')) return { error: '장면을 만드는 중이에요. 끝난 뒤 다시 눌러 주세요' };
+    const p = filmPlan(org, st);
+    if (p.error) { storyLog(org, st, user.name, `영상을 만들지 않음: ${p.error}`); save(); return p; }
+  }
+  st.video = { n: (v ? v.n : 0) + 1, status: 'rendering', fmt: 'landscape', tpl: VIDEO.TEMPLATES[0].id, photos: st.audio.length && st.people !== 'no' ? st.photos.map((_, i) => i) : [], scenes: [], subsText: null, at: Date.now(), by: user.name,
+    aiVoice: !st.audio.length, elder: null, consent: null, up: null, youtube: v && v.youtube ? v.youtube : null, meta: null };
+  if (v && v.youtube) st.video.youtubeOld = true;
+  storyLog(org, st, user.name, `영상 v${st.video.n} 만들기 시작`); save(); emit('story', {}, org.id);
+  runFilm(org, st, st.video, user, waiting).catch(e => { console.error(e); filmFail(org, st, st.video, '영상을 만들지 못했어요.'); });
+  return { ok: true };
+}
+function filmFail(org, st, v, why) {
+  Object.assign(v, { status: 'failed', error: why });
+  storyLog(org, st, '영상 만들기', `실패: ${why}`); save(); emit('story', {}, org.id);
+  storyNote(org, `${st.elderName} 어르신의 이야기 #${st.n} 영상을 만들지 못했어요: ${why}`);
+}
+async function runFilm(org, st, v, user, waiting) {
+  if (waiting) await waiting;
+  const room = storyRoom(org), ctx = { orgId: org.id, roomId: room ? room.id : null, roomName: room ? room.name : '어르신 이야기', botId: 'story', member: { k: 'u:' + user.id, kind: 'web', name: user.name } };
+  const p = filmPlan(org, st);
+  if (p.error) return filmFail(org, st, v, p.error);
+  if (p.make) { addSceneUse(org, STORY.dayOf(Date.now()), p.make); save(); }
+  let list = p.list;
+  if (!list) {
+    const r = await planScenes(org, st, ctx, user.name, p.segs);
+    if (r.error) { addSceneUse(org, STORY.dayOf(Date.now()), -p.make); return filmFail(org, st, v, r.error); } // 장면은 하나도 안 만듦
+    list = st.scenes.filter(x => x.status === 'draft' && x.film);
+  }
+  const jobs = await genScenes(org, st, list.filter(x => x.status !== 'ready'), ctx, user.name, sc => st.audio.length ? '' : sc.say);
+  addSceneUse(org, STORY.dayOf(Date.now()), -list.filter(x => x.status === 'failed' && x.refused).length); save(); // 서버가 받지 않은 장면은 하루 장면 수에서 뺌
+  const ready = list.filter(x => x.status === 'ready'), miss = list.length - ready.length;
+  if (!ready.length) return filmFail(org, st, v, (jobs.find(g => g.error) || {}).error || list[0].error || 'AI 장면을 만들지 못했어요');
+  const dir = storyDir(org, st), name = `video-${v.n}.mp4`, file = x => path.join(dir, path.basename(x.file));
+  const base = { fmt: v.fmt, tplId: v.tpl, title: st.draft.title, elderName: st.elderName, orgName: org.name, out: path.join(dir, name), workDir: dir };
+  const r = st.audio.length
+    ? await VIDEO.render({ ...base, photos: v.photos.map(i => path.join(dir, path.basename(st.photos[i].file))), scenes: ready.map(file), audio: st.audio.map(a => path.join(dir, path.basename(a.file))), subs: durs => VIDEO.buildSubs(st, durs) })
+    : await VIDEO.renderClips({ ...base, clips: ready.map(x => ({ path: file(x), sub: x.say })) });
+  if (!r.ok) { if (r.log) console.error('영상 만들기 실패', st.id, r.log); return filmFail(org, st, v, r.error); }
+  for (const f of fs.readdirSync(dir)) if (/^video-\d+\.mp4$/.test(f) && f !== name) try { fs.unlinkSync(path.join(dir, f)); } catch (_) {}
+  Object.assign(v, { status: 'ready', file: name, dur: r.dur, size: r.size, readyAt: Date.now(), error: null, scenes: ready.map(x => x.id), aiSeconds: r.aiSeconds || Math.round((r.dur - VIDEO.INTRO - VIDEO.OUTRO) * 10) / 10 });
+  storyLog(org, st, '영상 만들기', `영상 v${v.n} 완성 (장면 ${ready.length}개, ${Math.round(r.dur)}초)`); save(); emit('story', {}, org.id);
+  const sent = await sendVideoToElder(org, st, user.name);
+  storyNote(org, `${st.elderName} 어르신의 이야기 #${st.n} 영상 v${v.n}을 만들${sent.ok ? '어 어르신께 텔레그램으로 보냈어요' : `었지만 어르신께 보내지 못했어요: ${sent.error}`}.${miss ? ` (장면 ${list.length}개 중 ${miss}개는 만들지 못해 빠졌어요. 「다시 만들기」를 누르면 빠진 장면만 만들어요)` : ''}`);
 }
 async function autoScene(org, elder, st, count, segs = null) {
   const room = storyRoom(org), ctx = { orgId: org.id, roomId: room ? room.id : null, roomName: room ? room.name : '어르신 1:1', botId: 'story', member: { k: 'e:' + elder.id, kind: 'elder', name: elder.name } };
@@ -4005,9 +4235,8 @@ async function autoScene(org, elder, st, count, segs = null) {
     if (!list.length) return fail('만들 장면이 없어요');
     // 글로 보낸 이야기만 AI 내레이션. 음성이 있으면 어르신 목소리를 그대로 씀
     const says = new Map(list.map(sc => { const t = st.audio.length ? '' : segs ? sc.say : SCENE.narration(sc.say, st.draft.script, used); if (t) used.push(t); return [sc, t]; }));
-    // 장면이 많아도 한 번에 3개씩만 만듦
-    const jobs = [], todo = [...list];
-    await Promise.all([0, 1, 2].map(async () => { while (todo.length) { const sc = todo.shift(), g = startScene(org, st, sc, '16:9', ctx, '이야기 봇', says.get(sc)); jobs.push(g); await g.done; } }));
+    const jobs = await genScenes(org, st, list, ctx, '이야기 봇', sc => says.get(sc));
+    st.autoSceneN = Math.max(0, st.autoSceneN - list.filter(x => x.refused).length); save(); // 서버가 받지 않은 장면은 하루 장면 수에서 뺌
     const ready = list.filter(sc => sc.status === 'ready');
     if (!ready.length) return fail((jobs.find(g => g.error) || {}).error || list[0].error || '알 수 없는 오류');
     const dir = storyDir(org, st), file = sc => path.join(dir, path.basename(sc.file));
