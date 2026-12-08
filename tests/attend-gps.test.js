@@ -78,6 +78,15 @@ function mk() { let ck = ''; return (p, bd) => new Promise(res => { const q = ht
   await loc(33, NEAR); chk('끝나면 어르신 메뉴를 되돌림', last(33).text.includes('김대표님 출근') && JSON.stringify(last(33).kb).includes('이야기 하기'));
   const n = sent.length; await dm(33, { text: '❓ 도움말' }); chk('이야기 봇은 그대로', sent.length > n && !last(33).text.includes('출근'));
 
+  // /story end
+  await dm(33, { text: '/mkt 홍보 문구' }); chk('끝내지 않아도 다른 봇 명령은 가로채지 않음', last(33).text.includes('아직 웹앱 채팅방과 연결되지'));
+  await dm(33, { text: '/story end' }); chk('/story end → 끝내고 메뉴를 치움', last(33).text.includes('이야기 봇을 끝냈어요') && last(33).kb.remove_keyboard === true);
+  await dm(33, { text: '옛날에 시장에서 국수 장사를 하던 이야기를 길게 적어 보냅니다.' }); chk('끝낸 뒤에는 이야기로 받지 않음', last(33).text.includes('끝낸 상태') && (await U1('/api/story')).j.stories.length === 0);
+  await dm(33, { text: '퇴근' }); await loc(33, NEAR); chk('끝낸 뒤에도 출퇴근은 됨, 어르신 메뉴는 다시 안 나옴', last(33).text.includes('김대표님 퇴근') && last(33).kb.remove_keyboard === true);
+  await dm(33, { text: '/story' }); chk('/story → 다시 시작 (메뉴 + 질문)', sent.slice(-2).some(x => JSON.stringify(x.kb || '').includes('이야기 하기')) && last(33).text.includes('「'));
+  await dm(33, { text: '옛날에 시장에서 국수 장사를 하던 이야기를 길게 적어 보냅니다.' }); chk('다시 시작하면 이야기를 받음', (await U1('/api/story')).j.stories.length === 1);
+  await dm(33, { text: '/story 끝' }); await dm(33, { text: '/story@hb' }); chk('하던 이야기를 이어서 함', last(33).text.includes('사진') && (await U1('/api/story')).j.stories.length === 1);
+
   // 단톡
   const code = (await U1(`/api/rooms/${r0}/link`, {})).j.code; await gm(55, '박민호', '/link ' + code);
   await gm(55, '박민호', '출근'); chk('단톡 "출근" → 1:1로 위치 버튼 (PUBLIC_URL 없이)', asks(last(55)) && last(G).text.includes('1:1 대화에서'));

@@ -1298,9 +1298,21 @@ ${BOTS.filter(b => !b.soon).map(b => `/${b.id} 요청내용 — ${b.name}에게 
 @${tgUsername} 요청내용 — 이 방의 기본 봇에게 요청
 봇의 메시지에 답장해도 대화가 이어집니다.
 메시지에 답장으로 /kb 제목 — 그 내용을 기업 지식베이스에 저장
-/in · /out (또는 "출근"·"퇴근") — 출퇴근 봇이 1:1 대화로 확인 링크를 보내요 (사무실 네트워크에서 열어야 기록)
+/end — 쓰고 있는 봇 끝내기 (출퇴근 봇은 /attend end) · /봇이름 end — 그 봇만 끝내기 · /봇이름 — 다시 시작
+/in · /out (또는 "출근"·"퇴근") — 출퇴근 봇이 1:1 대화에서 위치(GPS)나 사무실 네트워크로 확인해요
 연결코드는 웹앱 채팅방의 "텔레그램" 버튼에서 받을 수 있어요.`;
 
+// ----- 봇 끝내기: /end(모두) · /봇이름 end(하나) -----
+// room.tgOff = 이 방의 텔레그램에서 끝낸 봇 id. 끝낸 봇은 부르지 않은 말에 답하지 않고, /봇이름 으로 부르면 다시 시작
+// /end는 출퇴근 봇을 빼고 끝냄 — 대화를 가로채지 않고, 모르는 사이 출근이 빠지면 안 되므로 /attend end 로만
+const END_RE = /^(end|stop|off|끝|끝내기|종료|그만)$/i;
+const botOff = (room, id) => (room.tgOff || []).includes(id);
+function endBots(room, only) {
+  const ids = (only ? [only] : room.bots.filter(id => id !== 'attend')).filter(id => botById(id) && room.bots.includes(id) && !botOff(room, id));
+  if (!ids.length) return only ? `${botById(only).name}은(는) 지금 쓰고 있지 않아요. 부르려면 /${only} 를 보내 주세요.` : '지금 쓰고 있는 봇이 없어요.';
+  room.tgOff = [...(room.tgOff || []), ...ids]; save();
+  return `${ids.map(id => botById(id).name).join(', ')}을(를) 끝냈어요. 부르기 전에는 이 대화에서 답하지 않아요.\n다시 쓰려면 ${ids.map(id => '/' + id).join(' · ')}`;
+}
 async function handleTelegram(msg) {
   if (!msg) return;
   // 어르신 이야기 봇: 연결 코드로 1:1 대화를 묶고, 묶인 어르신의 1:1 대화는 모두 이야기 봇이 받음 (음성·사진 포함)
@@ -1311,7 +1323,22 @@ async function handleTelegram(msg) {
     if (await attPrivate(msg)) return; // 위치 보내기·출근·퇴근 (어르신으로 연결된 대화에서도)
     if (code) return code[0] === 'E' ? bindElder(msg, code) : joinElder(msg, code);
     const el = elderByChat(msg.chat.id);
-    if (el) return handleElder(el.org, el.elder, msg);
+    if (/^\/end(@\w+)?$/i.test(String(msg.text || '').trim()) && !expertByChat(msg.chat.id)) { // 전문가의 /end는 상담 종료
+      const room = roomByChat(msg.chat.id), waiting = S.attGeo[msg.from.id], story = el && !el.elder.paused;
+      if (waiting) { delete S.attGeo[msg.from.id]; save(); }
+      if (room) { addMsg(room, { from: 'tg', name: msg.from.first_name || '텔레그램 사용자', text: '/end', tgUid: msg.from.id }); const t = endBots(room); addMsg(room, { from: 'sys', text: t }); if (room.tgOff || !story) await geoDone(msg.chat.id, t); }
+      if (story) return elderEnd(el.elder);
+      return room ? null : geoDone(msg.chat.id, waiting ? '취소했어요.' : '지금 쓰고 있는 봇이 없어요.');
+    }
+    if (el) {
+      const t = String(msg.text || '').trim(), sm = t.match(/^\/story(?:@\w+)?(?:\s+([\s\S]*))?$/i), linked = roomByChat(msg.chat.id);
+      if (sm) return END_RE.test((sm[1] || '').trim()) ? elderEnd(el.elder) : elderResume(el.org, el.elder);
+      if (el.elder.paused && menuOf(t)) el.elder.paused = false; // 예전 메뉴 버튼을 누르면 다시 시작
+      // 다른 봇 명령과 (방과 연결된 대화의) 출근·퇴근은 이야기 봇이 가로채지 않음
+      const other = (/^\//.test(t) && !/^\/(start|help|menu|stop|cancel)\b/i.test(t)) || (linked && ATT.actionOf(t));
+      if (!el.elder.paused && !other) return handleElder(el.org, el.elder, msg);
+      if (el.elder.paused && !linked && !/^\//.test(t) && !expertByChat(msg.chat.id)) return tgSend(msg.chat.id, '이야기 봇을 끝낸 상태예요. 다시 이야기하시려면 /story 를 눌러 주세요.');
+    }
     if (S.elderJoins && S.elderJoins[msg.chat.id]) return joinElderName(msg);
   }
   if (msg.document) {
@@ -1387,6 +1414,7 @@ async function handleTelegram(msg) {
 
   const mention = tgUsername && new RegExp('@' + tgUsername + '\\b', 'i');
   const replyToBot = msg.reply_to_message && msg.reply_to_message.from && msg.reply_to_message.from.username === tgUsername;
+  if ((cmd === 'in' || cmd === 'out') && room && botOff(room, 'attend')) { room.tgOff = room.tgOff.filter(x => x !== 'attend'); save(); }
   if ((cmd === 'in' || cmd === 'out') && room) return runBot(room, 'attend', cmd === 'in' ? '출근' : '퇴근', { author: name, tgUid, source: 'telegram', chatId: chat.id });
   if (cmd === 'kb') {
     if (!room) return tgSend(chat.id, '이 대화는 아직 웹앱 채팅방과 연결되지 않았어요.');
@@ -1396,10 +1424,27 @@ async function handleTelegram(msg) {
     const it = kbSave(orgById(room.orgId), { title: arg || body.split('\n')[0], body, source: { roomId: room.id, via: 'telegram' } }, { name, k: 't:' + tgUid });
     return tgSend(chat.id, it.error ? it.error : `지식베이스에 저장했어요: #${it.n} ${it.title}\n웹앱 「지식베이스」에서 고치거나 찾을 수 있어요.`);
   }
+  const endOne = cmd && botById(cmd) && END_RE.test(arg) ? cmd : null;
+  if (cmd === 'end' || endOne) {
+    if (!room) return tgSend(chat.id, '이 대화에서 쓰고 있는 봇이 없어요.');
+    if (endOne === 'attend' && S.attGeo[tgUid]) delete S.attGeo[tgUid];
+    addMsg(room, { from: 'tg', name, text, tgUid });
+    const t = endBots(room, endOne); addMsg(room, { from: 'sys', text: t });
+    return tgSend(chat.id, t);
+  }
   let botId = null;
-  if (cmd && botById(cmd)) botId = cmd;
+  if (cmd && botById(cmd)) {
+    botId = cmd;
+    if (room && botOff(room, cmd)) { // 끝낸 봇을 부르면 다시 시작. 요청 없이 부르기만 했으면 토큰을 쓰지 않음
+      room.tgOff = room.tgOff.filter(x => x !== cmd); save();
+      if (!arg) { const t = `${botById(cmd).name}을(를) 다시 시작했어요.`; addMsg(room, { from: 'tg', name, text, tgUid }); addMsg(room, { from: 'sys', text: t }); return tgSend(chat.id, t); }
+    }
+  }
   else if (cmd) return tgSend(chat.id, `"/${cmd}"는 없는 명령이에요.\n${HELP()}`);
-  else if ((mention && mention.test(text)) || replyToBot || isPrivate) botId = (room && room.bots.find(id => botById(id))) || 'mkt';
+  else if ((mention && mention.test(text)) || replyToBot || isPrivate) {
+    botId = room ? room.bots.find(id => botById(id) && !botOff(room, id)) || (room.bots.some(id => botById(id)) ? null : 'mkt') : 'mkt';
+    if (!botId && !ATT.actionOf(text)) { addMsg(room, { from: 'tg', name, text, tgUid }); forwardToExperts(room, `${name}: ${text}`); return tgSend(chat.id, `봇을 모두 끝낸 상태예요. 다시 쓰려면 ${room.bots.filter(id => botById(id)).map(id => '/' + id).join(' · ')}`); }
+  }
 
   // 연결 안 된 대화: 어느 기업인지 알 수 없으므로 봇을 쓰지 않고 연결 방법만 안내
   if (!room) {
@@ -1412,10 +1457,11 @@ async function handleTelegram(msg) {
   forwardToExperts(room, `${name}: ${text}`);
   // 일정 봇이 있는 방: 일정 이야기로 보이는 메시지는 명령 없이도 알아서 반영 (아니면 조용히 넘어감)
   // 할 일 봇이 있는 방: 할 일로 보이는 말은 보낸 사람의 할 일로 반영 (일정 봇도 있으면 "할 일·todo"라고 쓴 것만)
+  if (!botId && room.bots.includes('attend') && ATT.actionOf(text) && botOff(room, 'attend')) return tgSend(chat.id, '출퇴근 봇을 끝낸 상태라 기록하지 않았어요. 다시 쓰려면 /attend 를 보내 주세요.');
   if (!botId && room.bots.includes('attend') && ATT.actionOf(text)) return runBot(room, 'attend', text, { author: name, tgUid, source: 'telegram', chatId: chat.id });
   const todoWord = /할\s*일|할일|todo|투두/i.test(text);
-  if (!botId && room.bots.includes('todo') && TODO.TODO_RE.test(text) && (todoWord || !room.bots.includes('sched'))) return runBot(room, 'todo', text, { author: name, tgUid, source: 'telegram', silent: true });
-  if (!botId && room.bots.includes('sched') && SCHED.SCHED_RE.test(text)) return runBot(room, 'sched', text, { author: name, tgUid, source: 'telegram', silent: true });
+  if (!botId && room.bots.includes('todo') && !botOff(room, 'todo') && TODO.TODO_RE.test(text) && (todoWord || !room.bots.includes('sched'))) return runBot(room, 'todo', text, { author: name, tgUid, source: 'telegram', silent: true });
+  if (!botId && room.bots.includes('sched') && !botOff(room, 'sched') && SCHED.SCHED_RE.test(text)) return runBot(room, 'sched', text, { author: name, tgUid, source: 'telegram', silent: true });
   if (botId) {
     if (!room.bots.includes(botId)) { room.bots.push(botId); addMsg(room, { from: 'sys', text: `${botById(botId).name}이(가) 텔레그램에서 호출돼 방에 들어왔어요` }); }
     const kind = botById(botId).kind;
@@ -1429,7 +1475,7 @@ async function pollTelegram() {
   tgUsername = me.result.username;
   await tg('deleteWebhook', {});
   await tg('setMyCommands', { commands: [
-    { command: 'help', description: '사용법' }, { command: 'bots', description: '전문가 봇 목록' },
+    { command: 'help', description: '사용법' }, { command: 'bots', description: '전문가 봇 목록' }, { command: 'end', description: '쓰고 있는 봇 끝내기' },
     { command: 'link', description: '웹앱 채팅방과 연결' }, { command: 'unlink', description: '연결 해제' },
     ...BOTS.filter(b => !b.soon).map(b => ({ command: b.id, description: b.name })),
     { command: 'team', description: '(전문가) 이 그룹을 전문가 팀방으로' }, { command: 'send', description: '(전문가 팀방) 기업에게 보내기' }, { command: 'use', description: '(전문가 팀방) 상담 연결' }, { command: 'join', description: '(전문가 팀방) 상담 참여 요청' }, { command: 'info', description: '(전문가) 기업 정보 문서 받기' }, { command: 'ir', description: '(전문가) IR 자료 보기' }, { command: 'irc', description: '(전문가) IR 코멘트: 장번호 내용' }, { command: 'ask', description: '(전문가) 기업 정보 묻기' },
@@ -2854,6 +2900,12 @@ async function userApi(req, res, p, sess) {
       addMsg(room, { from: 'story', text: runStoryCommand(org, user, sc) }, { fromTeam: true });
       return json(res, 200, { ok: true });
     }
+    const em = text.trim().match(/^\/(?:end|(\w+)\s+(\S+))$/i), eb = em && em[1] ? em[1].toLowerCase() : null;
+    if (em && (!eb || (botById(eb) && END_RE.test(em[2])))) {
+      addMsg(room, { from: 'me', text, to: null, by: user.name, uid: user.id });
+      const t = endBots(room, eb); addMsg(room, { from: 'sys', text: room.tgChatId ? t : t + '\n(웹 채팅에서는 받는 봇을 고르면 언제든 답해요)' }); if (room.tgChatId) tgSend(room.tgChatId, t);
+      return json(res, 200, { ok: true });
+    }
     addMsg(room, { from: 'me', text, to: b.to || null, by: user.name, uid: user.id });
     if (room.tgChatId) tgSend(room.tgChatId, `[웹앱] ${text}`);
     forwardToExperts(room, text);
@@ -3086,7 +3138,7 @@ function addSite(org, s, by) {
   save(); emit('att', {}, org.id); emit('room', {}, org.id);
 }
 // 위치 버튼을 치울 때: 어르신으로 연결된 대화면 어르신 메뉴를 되돌림
-const geoDone = (chatId, text) => tg('sendMessage', { chat_id: chatId, text, reply_markup: elderByChat(chatId) ? MENU_KB : { remove_keyboard: true } });
+const geoDone = (chatId, text) => tg('sendMessage', { chat_id: chatId, text, reply_markup: (elderByChat(chatId) || { elder: { paused: true } }).elder.paused ? { remove_keyboard: true } : MENU_KB });
 async function askGeo(uid, x) {
   S.attGeo[uid] = { ...x, exp: Date.now() + ATT_GEO_MIN * 6e4 }; save();
   const what = x.op === 'site' ? `「${x.name}」 위치를 정할게요. 지금 사무실에 계실 때` : `${x.name}님 ${x.action === 'in' ? '출근' : '퇴근'} 확인이에요.`;
@@ -3103,7 +3155,7 @@ async function attCode(msg, code) {
   if (c.op === 'site' && !user.tgUid && !userByTg(uid)) { user.tgUid = uid; save(); emit('att', {}, org.id); } // 대표 본인의 링크이므로 출퇴근 계정도 함께 연결
   if (c.op === 'site') return askGeo(uid, { op: 'site', orgId: org.id, userId: user.id, name: c.name, radius: c.radius });
   for (const u of S.users) if (u.tgUid === uid) u.tgUid = null;
-  user.tgUid = uid; save(); emit('att', {}, org.id);
+  user.tgUid = uid; user.attOff = false; save(); emit('att', {}, org.id);
   return tgSend(msg.chat.id, `${user.name}님(${org.name}) 계정과 연결했어요.\n이제 이 대화에 "출근" 또는 "퇴근"이라고 보내고 위치를 보내면 기록돼요.`);
 }
 // 1:1 대화에서 출퇴근에 해당하는 메시지면 처리하고 true
@@ -3139,6 +3191,14 @@ async function attPrivate(msg) {
   const cm = text.match(/^\/(attend|in|out)(?:@\w+)?(?:\s+([\s\S]*))?$/i), cmd = cm && cm[1].toLowerCase();
   const action = cmd === 'in' || cmd === 'out' ? cmd : ATT.actionOf(cmd ? cm[2] : text);
   if ((!action && !cmd) || roomByChat(chatId)) return false;
+  if (cmd === 'attend' && END_RE.test((cm[2] || '').trim())) {
+    delete S.attGeo[uid]; if (user) user.attOff = true; save();
+    await geoDone(chatId, user ? '출퇴근 봇을 끝냈어요. 이제 "출근"·"퇴근"이라고 보내도 기록하지 않아요.\n다시 쓰려면 /attend 를 보내 주세요.' : '출퇴근 봇을 쓰고 있지 않아요.'); return true;
+  }
+  if (user && user.attOff) {
+    if (!cmd) { await tgSend(chatId, '출퇴근 봇을 끝낸 상태라 기록하지 않았어요. 다시 쓰려면 /attend 를 보내 주세요.'); return true; }
+    user.attOff = false; save();
+  }
   const org = user && orgById(user.orgId);
   if (!org) { await tgSend(chatId, '출퇴근을 쓰려면 함께봇 계정과 이 텔레그램을 한 번 연결해야 해요.\n컴퓨터에서 함께봇에 로그인 → 「출퇴근」 상자의 [텔레그램 연결] → 나온 링크를 열고 「시작」을 눌러 주세요.\n회사 단톡이 함께봇과 연결돼 있으면 단톡에 "출근"이라고 보내도 돼요.'); return true; }
   if (!org.att || !org.att.sites || !org.att.sites.length) { await tgSend(chatId, '기업 대표가 아직 사무실 위치를 정하지 않았어요. 대표 계정의 「출퇴근 → 기록 보기」에서 정할 수 있어요.'); return true; }
@@ -3257,7 +3317,7 @@ async function bindElder(msg, code) {
     if (e.code !== code) continue;
     if (e.active === false) return tgSend(msg.chat.id, '지금은 이 연결 코드를 쓸 수 없어요. 담당자에게 문의해 주세요.');
     for (const o2 of S.orgs) for (const e2 of o2.elders || []) if (e2 !== e && e2.tgChatId === msg.chat.id) e2.tgChatId = null;
-    Object.assign(e, { tgChatId: msg.chat.id, tgUid: msg.from && msg.from.id, linkedAt: Date.now(), code: null });
+    Object.assign(e, { paused: false, tgChatId: msg.chat.id, tgUid: msg.from && msg.from.id, linkedAt: Date.now(), code: null });
     save();
     storyNote(o, `${e.name} 어르신이 텔레그램과 연결됐어요.`);
     return elderWelcome(o, e);
@@ -3400,6 +3460,20 @@ async function elderSituation(org, elder, msg) {
   return elderSay(elder, `이렇게 들었어요.\n\n"${elder.sitDraft}"\n\n이 내용에 맞춰 질문을 드릴까요? 알려 주신 내용은 질문을 만들 때와 담당자만 봐요.`, [[B('네, 맞아요', 'sok')], [B('다시 말할게요', 'sre')], [B('그냥 기본 질문으로', 'sno')]]);
 }
 
+// /story end: 이 대화를 이야기 봇이 더 받지 않음 (연결·하던 이야기·활동 기록은 그대로). /story: 다시 시작
+async function elderEnd(elder) {
+  const was = elder.paused;
+  Object.assign(elder, { paused: true, awaitSit: null, sitDraft: null, kbAt: null }); save();
+  return tg('sendMessage', { chat_id: elder.tgChatId, text: was ? '이야기 봇은 이미 끝낸 상태예요. 다시 하시려면 /story 를 눌러 주세요.' : `이야기 봇을 끝냈어요. 이제 이 대화에서 다른 봇을 쓸 수 있어요.${elder.cur ? '\n하던 이야기는 그대로 남아 있어요.' : ''}\n다시 이야기하시려면 /story 를 눌러 주세요.`, reply_markup: { remove_keyboard: true } });
+}
+async function elderResume(org, elder) {
+  ensureStory(org);
+  if (elder.active === false) return tgSend(elder.tgChatId, '지금은 이야기 봇을 쓸 수 없어요. 담당자에게 문의해 주세요.');
+  elder.paused = false; save();
+  await elderMenu(elder, '이야기 봇이에요. 끝내시려면 /story end 를 보내 주세요.');
+  const st = elder.cur && storyById(org, elder.cur);
+  return elderGuide(org, elder, st && STORY.OPEN.has(st.status) ? st : null);
+}
 async function handleElder(org, elder, msg) {
   ensureStory(org);
   if (elder.active === false) return tgSend(msg.chat.id, '지금은 이야기 봇을 쓸 수 없어요. 담당자에게 문의해 주세요.');
@@ -3571,6 +3645,7 @@ async function handleStoryCallback(cq) {
   if (!el || el.elder.active === false) return chatId && tgSend(chatId, '지금은 이야기 봇을 쓸 수 없어요. 담당자에게 문의해 주세요.');
   const { org, elder } = el;
   ensureStory(org);
+  if (elder.paused && ['go', 'q', 'sit', 'sre', 'fix'].includes(act)) { elder.paused = false; save(); } // 답을 기다리는 버튼을 누르면 다시 시작
   const clear = () => cq.message && cq.message.message_id && tg('editMessageReplyMarkup', { chat_id: chatId, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [] } });
   if (act === 'sit') {
     const cur = elder.cur && storyById(org, elder.cur);
