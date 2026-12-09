@@ -584,6 +584,13 @@ async function runDeckBot(bot, room, org, text) {
 
 // ---------- 일정 봇 ----------
 // org.sched = { items:[...], log:[...], v, token, updatedAt } — 일정표는 /g/토큰 링크로 로그인 없이 볼 수 있음
+// 일정 봇은 모든 방에 기본으로 들어 있음 (내보낼 수 있음). room.schedAuto = 초대가 아니라 기본으로 들어온 것
+//   → 다른 봇을 초대한 방에서는 그 봇이 먼저 답하도록, 1:1 기본 봇과 할 일 자동 반영에서 순서를 양보
+// 예전 방에는 한 번만 넣음. 텔레그램과 연결된 방은 대화에 갑자기 끼어들지 않게 그대로 둠
+if (!S.schedDefault) {
+  for (const r of S.rooms) if (!r.tgChatId && !r.bots.includes('sched')) { r.bots.push('sched'); r.schedAuto = true; }
+  S.schedDefault = true; save();
+}
 const ensureSched = org => org.sched || (org.sched = { items: [], log: [], v: 0, token: crypto.randomBytes(12).toString('hex'), updatedAt: null });
 const schedUrl = org => `${PUBLIC_URL ? PUBLIC_URL.replace(/\/$/, '') : ''}/g/${ensureSched(org).token}`;
 function schedMode(text) {
@@ -597,7 +604,8 @@ const parseJson = t => { try { return JSON.parse(String(t).slice(String(t).index
 // kind 'todo'이면 할 일 봇: 같은 기능(추가·변경·연기·취소·완료·상세 계획·보고 PPT)을 할 일표(org.todo)에 적용
 async function runSchedBot(bot, room, org, text, mode, ctx, kind = 'sched') {
   const T = kind === 'todo';
-  const sc = T ? ensureTodo(org) : ensureSched(org), url = T ? todoUrl(org) : schedUrl(org), who = ctx.author || '기업방', source = ctx.source || 'web';
+  const me = !T && ctx.tgUid && userByTg(ctx.tgUid); // 텔레그램을 연결한 직원은 계정 이름으로 (출근 시간을 그 사람과 맞추기 위해)
+  const sc = T ? ensureTodo(org) : ensureSched(org), url = T ? todoUrl(org) : schedUrl(org), who = (me && me.orgId === org.id && me.name) || ctx.author || '기업방', source = ctx.source || 'web';
   const W = T ? { box: '할 일표', it: '할 일', ev: 'todo' } : { box: '일정표', it: '일정', ev: 'sched' };
   const card = (u = url) => T ? { todo: { v: sc.v, url: u } } : { sched: { v: sc.v, url: u } };
   const linkNote = PUBLIC_URL ? '' : ' (서버에 PUBLIC_URL을 설정하면 전체 주소로 보여요)';
@@ -614,7 +622,8 @@ JSON 하나만 출력: {"ops":[...], "ask":"날짜·대상이 모호할 때만 �
 - 추가: {"op":"add","title":"짧은 제목","start":"YYYY-MM-DD","end":"YYYY-MM-DD","owner":"말에 있을 때만","note":""}
 - 날짜·기간·제목·담당 변경, 연기, 당김: {"op":"update","id":"기존 id","start":"YYYY-MM-DD","end":"YYYY-MM-DD","title":"","owner":""} (바뀌는 칸만)
 - 취소: {"op":"cancel","id":"","reason":""} / 완료: {"op":"done","id":""} / 취소한 ${W.it} 다시 진행: {"op":"restore","id":""}
-- "다음 주 화요일", "3일간" 같은 말은 오늘 기준으로 날짜를 계산하세요. 하루짜리면 start=end.${T ? `
+- "다음 주 화요일", "3일간" 같은 말은 오늘 기준으로 날짜를 계산하세요. 하루짜리면 start=end.${T ? '' : `
+- 출근 시간을 정하는 말("내일 10시 반 출근", "이수진 12/15 오후 2시 출근")은 title을 "이름 출근 HH:MM"(24시간), owner를 그 사람(말에 없으면 말한 사람 "${who}")으로 하세요. 모든 직원이면 title "전 직원 출근 HH:MM", owner "". 그날 그 사람의 출근 일정이 이미 있으면 새로 만들지 말고 고치세요.\n- 직원의 휴가를 알리는 말("저 12/15~16 휴가예요", "이수진 내일 오전 반차")은 title을 "이름 휴가"·"이름 오전 반차"·"이름 오후 반차", owner를 그 사람(말에 없으면 말한 사람 "${who}")으로 하세요.`}${T ? `
 [할 일 규칙] start는 시작일(말이 없으면 오늘), end는 마감일입니다. 마감을 알 수 없으면 ops를 비우고 ask로 마감을 물으세요. owner는 말에 다른 사람이 없으면 말한 사람 "${who}"입니다. "다 했어요", "끝냈어요"는 그 사람의 할 일 완료(done)입니다.` : ''}`;
     const r = await callClaude(system, `[${who}${source === 'telegram' ? ' · 텔레그램' : ' · 기업방'}] ${text}`, 1500);
     if (r.error) return ctx.silent ? { silent: true } : { error: r.error };
@@ -1091,9 +1100,18 @@ async function answerRequest(ex, reqId, accept) {
 }
 async function handleCallback(cq) {
   if (String(cq.data || '').startsWith('st|')) return handleStoryCallback(cq);
+  const dm = String(cq.data || '').match(/^at\|(am|pm|off|day|ot|xo|xl)\|(\d{4}-\d{2}-\d{2})$/);
+  if (dm) { await tg('answerCallbackQuery', { callback_query_id: cq.id }); return attDayButton(cq, dm[1], dm[2]); }
+  const lm = String(cq.data || '').match(/^at\|link\|(on|off)$/);
+  if (lm) { // [출근 링크 켜기]·[끄기]
+    await tg('answerCallbackQuery', { callback_query_id: cq.id });
+    const u = userByTg(cq.from.id), org = u && orgById(u.orgId), on = lm[1] === 'on'; if (!org || !cq.message) return;
+    setAttLink(org, u, on, 'telegram');
+    return tg('sendMessage', { chat_id: cq.message.chat.id, text: on ? '출근 링크를 켰어요. 오전 9시(일정표에 출근 시간을 정했으면 그 시간)에 보내 드려요.\n켠 시각이 기업 로그에 남아요.' : '출근 링크를 껐어요. 출근·반차·급휴가 링크를 보내지 않아요. 출근할 때는 "출근"이나 /attend 를 보내 주세요.\n평일 오후 6시까지 출근·반차·휴가 기록이 없으면 무단 결근으로 기록돼요.\n끈 시각이 기업 로그에 남아요.', reply_markup: { inline_keyboard: [[linkBtn(u)]] } });
+  }
   if (/^at\|(in|out)$/.test(cq.data || '')) { // /attend의 [출근]·[퇴근] 버튼
     await tg('answerCallbackQuery', { callback_query_id: cq.id });
-    return cq.message && attPrivate({ chat: cq.message.chat, from: cq.from, text: '/' + cq.data.slice(3) });
+    return cq.message && attPrivate({ chat: cq.message.chat, from: cq.from, text: '/' + cq.data.slice(3), btn: true });
   }
   const ex = expertByChat(cq.message && cq.message.chat.id);
   const [kind, id] = String(cq.data || '').split(':');
@@ -1298,16 +1316,20 @@ ${BOTS.filter(b => !b.soon).map(b => `/${b.id} 요청내용 — ${b.name}에게 
 @${tgUsername} 요청내용 — 이 방의 기본 봇에게 요청
 봇의 메시지에 답장해도 대화가 이어집니다.
 메시지에 답장으로 /kb 제목 — 그 내용을 기업 지식베이스에 저장
-/end — 쓰고 있는 봇 끝내기 (출퇴근 봇은 /attend end) · /봇이름 end — 그 봇만 끝내기 · /봇이름 — 다시 시작
+/end — 쓰고 있는 봇 끝내기 (출퇴근 봇은 계속 켜져 있어요) · /봇이름 end — 그 봇만 끝내기 · /봇이름 — 다시 시작
 /in · /out (또는 "출근"·"퇴근") — 출퇴근 봇이 1:1 대화에서 위치(GPS)나 사무실 네트워크로 확인해요
 연결코드는 웹앱 채팅방의 "텔레그램" 버튼에서 받을 수 있어요.`;
 
 // ----- 봇 끝내기: /end(모두) · /봇이름 end(하나) -----
 // room.tgOff = 이 방의 텔레그램에서 끝낸 봇 id. 끝낸 봇은 부르지 않은 말에 답하지 않고, /봇이름 으로 부르면 다시 시작
-// /end는 출퇴근 봇을 빼고 끝냄 — 대화를 가로채지 않고, 모르는 사이 출근이 빠지면 안 되므로 /attend end 로만
+// /end는 출퇴근 봇을 빼고 끝냄 — 대화를 가로채지 않고, 모르는 사이 출근이 빠지면 안 되므로 끝낼 수 없음 (출근 링크만 각자 끔)
 const END_RE = /^(end|stop|off|끝|끝내기|종료|그만)$/i;
 const botOff = (room, id) => (room.tgOff || []).includes(id);
+const ATT_NO_END = '출퇴근 봇은 끝낼 수 없어요. 출근 링크를 받지 않으려면 1:1 대화에서 /attend 를 보내고 [출근 링크 끄기]를 눌러 주세요.';
+for (const r of S.rooms) if (r.tgOff) r.tgOff = r.tgOff.filter(x => x !== 'attend'); // 예전에 /attend end로 끝낸 것
+for (const u of S.users) delete u.attOff;
 function endBots(room, only) {
+  if (only === 'attend') return ATT_NO_END;
   const ids = (only ? [only] : room.bots.filter(id => id !== 'attend')).filter(id => botById(id) && room.bots.includes(id) && !botOff(room, id));
   if (!ids.length) return only ? `${botById(only).name}은(는) 지금 쓰고 있지 않아요. 부르려면 /${only} 를 보내 주세요.` : '지금 쓰고 있는 봇이 없어요.';
   room.tgOff = [...(room.tgOff || []), ...ids]; save();
@@ -1414,7 +1436,6 @@ async function handleTelegram(msg) {
 
   const mention = tgUsername && new RegExp('@' + tgUsername + '\\b', 'i');
   const replyToBot = msg.reply_to_message && msg.reply_to_message.from && msg.reply_to_message.from.username === tgUsername;
-  if ((cmd === 'in' || cmd === 'out') && room && botOff(room, 'attend')) { room.tgOff = room.tgOff.filter(x => x !== 'attend'); save(); }
   if ((cmd === 'in' || cmd === 'out') && room) return runBot(room, 'attend', cmd === 'in' ? '출근' : '퇴근', { author: name, tgUid, source: 'telegram', chatId: chat.id });
   if (cmd === 'kb') {
     if (!room) return tgSend(chat.id, '이 대화는 아직 웹앱 채팅방과 연결되지 않았어요.');
@@ -1442,7 +1463,9 @@ async function handleTelegram(msg) {
   }
   else if (cmd) return tgSend(chat.id, `"/${cmd}"는 없는 명령이에요.\n${HELP()}`);
   else if ((mention && mention.test(text)) || replyToBot || isPrivate) {
-    botId = room ? room.bots.find(id => botById(id) && !botOff(room, id)) || (room.bots.some(id => botById(id)) ? null : 'mkt') : 'mkt';
+    let live = room ? room.bots.filter(id => botById(id) && !botOff(room, id)) : [];
+    if (room && (room.tgOff || []).length && live.every(id => id === 'attend')) live = []; // 다른 봇을 모두 끝내면 출퇴근 봇은 "출근"·"퇴근"에만 답함
+    botId = room ? live.find(id => !(id === 'sched' && room.schedAuto)) || (live.length && !SCHED.SCHED_RE.test(text) ? 'mkt' : live[0]) || (room.bots.some(id => botById(id)) ? null : 'mkt') : 'mkt';
     if (!botId && !ATT.actionOf(text)) { addMsg(room, { from: 'tg', name, text, tgUid }); forwardToExperts(room, `${name}: ${text}`); return tgSend(chat.id, `봇을 모두 끝낸 상태예요. 다시 쓰려면 ${room.bots.filter(id => botById(id)).map(id => '/' + id).join(' · ')}`); }
   }
 
@@ -1457,10 +1480,9 @@ async function handleTelegram(msg) {
   forwardToExperts(room, `${name}: ${text}`);
   // 일정 봇이 있는 방: 일정 이야기로 보이는 메시지는 명령 없이도 알아서 반영 (아니면 조용히 넘어감)
   // 할 일 봇이 있는 방: 할 일로 보이는 말은 보낸 사람의 할 일로 반영 (일정 봇도 있으면 "할 일·todo"라고 쓴 것만)
-  if (!botId && room.bots.includes('attend') && ATT.actionOf(text) && botOff(room, 'attend')) return tgSend(chat.id, '출퇴근 봇을 끝낸 상태라 기록하지 않았어요. 다시 쓰려면 /attend 를 보내 주세요.');
   if (!botId && room.bots.includes('attend') && ATT.actionOf(text)) return runBot(room, 'attend', text, { author: name, tgUid, source: 'telegram', chatId: chat.id });
   const todoWord = /할\s*일|할일|todo|투두/i.test(text);
-  if (!botId && room.bots.includes('todo') && !botOff(room, 'todo') && TODO.TODO_RE.test(text) && (todoWord || !room.bots.includes('sched'))) return runBot(room, 'todo', text, { author: name, tgUid, source: 'telegram', silent: true });
+  if (!botId && room.bots.includes('todo') && !botOff(room, 'todo') && TODO.TODO_RE.test(text) && (todoWord || !room.bots.includes('sched') || room.schedAuto)) return runBot(room, 'todo', text, { author: name, tgUid, source: 'telegram', silent: true });
   if (!botId && room.bots.includes('sched') && !botOff(room, 'sched') && SCHED.SCHED_RE.test(text)) return runBot(room, 'sched', text, { author: name, tgUid, source: 'telegram', silent: true });
   if (botId) {
     if (!room.bots.includes(botId)) { room.bots.push(botId); addMsg(room, { from: 'sys', text: `${botById(botId).name}이(가) 텔레그램에서 호출돼 방에 들어왔어요` }); }
@@ -1869,7 +1891,7 @@ async function adminApi(req, res, p, sess) {
     const user = { id: newId('u'), orgId: org.id, loginId, name: str(b.userName, 30) || name, role: 'owner' }; // 첫 계정 = 기업 대표
     setPw(user, b.password);
     S.orgs.push(org); S.users.push(user);
-    S.rooms.push({ id: newId('r'), orgId: org.id, name: '우리 팀 마케팅', bots: [], humans: [], msgs: [] });
+    S.rooms.push({ id: newId('r'), orgId: org.id, name: '우리 팀 마케팅', bots: ['sched'], schedAuto: true, humans: [], msgs: [] });
     save(); emit('room', {}, org.id);
     return json(res, 200, { ok: true, orgId: org.id });
   }
@@ -2327,6 +2349,19 @@ async function userApi(req, res, p, sess) {
         org.att.sites = sites.filter(x => x !== s); KB.append(org.id, 'att', { at: Date.now(), op: 'site-remove', by: user.name, name: s.name }); save(); emit('att', {}, org.id);
         return json(res, 200, { ok: true });
       }
+      if (b.op === 'save') { // 기록 화면의 [이 GPS 저장]: 비정상 기록의 위치를 사무실로 저장하고 그 기록을 정상으로
+        const rec = (org.att.records || []).find(x => x.id === b.id), x = rec && (b.side === 'out' ? rec.out : rec.in);
+        if (!x || x.lat == null) return BAD(res, 'GPS 값이 없는 기록이에요', 404);
+        if (x.bad) ATT.rejudge(org.att, rec); // 그사이 다른 기록으로 같은 곳을 저장했으면 새로 만들지 않음
+        if (x.bad) {
+          if (sites.length >= ATT.SITE_MAX) return BAD(res, `사무실 위치는 ${ATT.SITE_MAX}곳까지 정할 수 있어요`);
+          addSite(org, { name: str(b.name, 30) || `추가 위치 ${sites.length + 1}`, radius: ATT.cleanRadius(b.radius), lat: x.lat, lng: x.lng }, user.name);
+          ATT.rejudge(org.att, rec);
+        }
+        KB.append(org.id, 'att', { at: Date.now(), op: 'judge-ok', by: user.name, date: rec.date, key: rec.key, name: rec.name, side: b.side === 'out' ? 'out' : 'in', site: x.site }); save(); emit('att', {}, org.id);
+        schedLeave(org, rec.key, rec.date);
+        return json(res, 200, { ok: true, site: x.site });
+      }
       const name = str(b.name, 30) || '사무실', radius = ATT.cleanRadius(b.radius);
       if (sites.length >= ATT.SITE_MAX) return BAD(res, `사무실 위치는 ${ATT.SITE_MAX}곳까지 정할 수 있어요`);
       if (b.op === 'add') {
@@ -2335,6 +2370,14 @@ async function userApi(req, res, p, sess) {
       }
       if (b.op === 'link') { if (!tgUsername) return BAD(res, '텔레그램 봇이 연결되지 않았어요'); return json(res, 200, { ok: true, link: attLink({ op: 'site', orgId: org.id, userId: user.id, name, radius }) }); }
       return BAD(res, '알 수 없는 요청이에요');
+    }
+    if (req.method === 'POST' && qs.get('set') === 'link') { const b = await body(req); setAttLink(org, user, !!b.on, 'web'); return json(res, 200, { ok: true }); } // 본인의 출근 링크 켜기·끄기
+    if (req.method === 'POST' && qs.get('set') === 'absent') { // 무단 결근 취소
+      if (!isOwner(user)) return BAD(res, '무단 결근은 기업 대표 계정만 취소할 수 있어요', 403);
+      const b = await body(req), l = (att.leaves || []).find(x => x.key === b.key && x.date === b.date && x.type === 'absent');
+      if (!l) return BAD(res, '없는 기록이에요', 404);
+      att.leaves = att.leaves.filter(x => x !== l); KB.append(org.id, 'att', { at: Date.now(), op: 'absent-cancel', by: user.name, date: l.date, key: l.key, name: l.name }); save(); emit('att', {}, org.id);
+      return json(res, 200, { ok: true });
     }
     if (req.method === 'POST' && qs.get('set') === 'tg') { // 내 계정과 텔레그램 연결 (GPS 출퇴근)
       const b = await body(req);
@@ -2348,14 +2391,15 @@ async function userApi(req, res, p, sess) {
       const r = attendDo(org, { key: 'u:' + user.id, name: user.name, kind: 'web' }, b.action, ip, 'web');
       return r.ok ? json(res, 200, { ok: true, msg: r.msg, already: !!r.already }) : BAD(res, r.msg, r.code === 'ip' ? 403 : 400);
     }
+    const seeGps = key => isOwner(user) || key === 'u:' + user.id; // 직원의 좌표는 대표와 본인만
     if (p === '/api/att.csv') {
       res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'cache-control': 'no-store', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`${org.name}_출퇴근_${month}.csv`)}` });
-      return res.end(ATT.csv(att, month));
+      return res.end(ATT.csv(att, month, seeGps));
     }
     const people = S.users.filter(u => u.orgId === org.id).map(u => ({ key: 'u:' + u.id, name: u.name, kind: 'web' }));
-    const today = ATT.dayK(Date.now()), rep = ATT.monthReport(att, month, people);
-    const todayList = [...people, ...rep.people.filter(x => !people.some(p => p.key === x.key))].map(pp => { const r = (att.records || []).find(x => x.key === pp.key && x.date === today); return { key: pp.key, name: pp.name, kind: pp.kind, in: r ? r.in.at : null, out: r && r.out ? r.out.at : null }; });
-    return json(res, 200, { owner: isOwner(user), ips: isOwner(user) ? att.ips || [] : undefined, ipCount: (att.ips || []).length, updatedBy: att.updatedBy || '', updatedAt: att.updatedAt || null, configured: !!(att.ips && att.ips.length), here: !!(att.ips && att.ips.length) && ATT.matcher(att.ips)(ip), geo: !!(att.sites && att.sites.length), sites: (att.sites || []).map(s => isOwner(user) ? { id: s.id, name: s.name, radius: s.radius, lat: s.lat, lng: s.lng, by: s.by } : { name: s.name, radius: s.radius }), tgBot: tgUsername || null, tgLinked: !!user.tgUid, myIp: ip, memo: att.memo || '', me: todayList.find(x => x.key === 'u:' + user.id), today: todayList, report: rep,
+    const today = ATT.dayK(Date.now()), rep = ATT.monthReport(att, month, people, seeGps);
+    const todayList = [...people, ...rep.people.filter(x => !people.some(p => p.key === x.key))].map(pp => { const r = (att.records || []).find(x => x.key === pp.key && x.date === today); return { key: pp.key, name: pp.name, kind: pp.kind, in: r ? r.in.at : null, out: r && r.out ? r.out.at : null, tag: r ? ATT.tagOf(att, r) : ATT.LEAVE[(ATT.leaveOn(att, pp.key, today) || {}).type] || '' }; });
+    return json(res, 200, { owner: isOwner(user), ips: isOwner(user) ? att.ips || [] : undefined, ipCount: (att.ips || []).length, updatedBy: att.updatedBy || '', updatedAt: att.updatedAt || null, configured: !!(att.ips && att.ips.length), here: !!(att.ips && att.ips.length) && ATT.matcher(att.ips)(ip), geo: !!(att.sites && att.sites.length), sites: (att.sites || []).map(s => isOwner(user) ? { id: s.id, name: s.name, radius: s.radius, lat: s.lat, lng: s.lng, by: s.by } : { name: s.name, radius: s.radius }), tgBot: tgUsername || null, tgLinked: !!user.tgUid, linkOn: !user.attLinkOff, log: (att.log || []).filter(x => isOwner(user) || x.key === 'u:' + user.id).slice(-50).reverse().map(x => ({ at: x.at, name: x.name, text: x.text, via: x.via })), myIp: ip, memo: att.memo || '', me: todayList.find(x => x.key === 'u:' + user.id), today: todayList, report: rep,
       denied: (att.denied || []).slice(-30).reverse().map(d => ({ at: d.at, name: d.name, action: d.action, ip: d.ip || `${d.site} ${ATT.distText(d.dist)}`, via: d.via })) });
   }
   // ----- 구성원별 AI 사용량 -----
@@ -2800,7 +2844,7 @@ async function userApi(req, res, p, sess) {
     save(); emit('room', {}, org.id); return json(res, 200, { ok: true });
   }
   if (p === '/api/rooms') {
-    const r = { id: newId('r'), orgId: org.id, name: str(b.name, 40) || '새 채팅방', bots: [], humans: [], msgs: [] };
+    const r = { id: newId('r'), orgId: org.id, name: str(b.name, 40) || '새 채팅방', bots: ['sched'], schedAuto: true, humans: [], msgs: [] };
     S.rooms.unshift(r); save(); emit('room', { roomId: r.id }, org.id); return json(res, 200, r);
   }
   const m = p.match(/^\/api\/rooms\/(\w+)\/(invite|kick|messages|link|unlink|rename|call|end|review|pay|cancelcall|join)$/);
@@ -2815,7 +2859,7 @@ async function userApi(req, res, p, sess) {
     }
     return json(res, 200, { ok: true });
   }
-  if (act === 'kick') { room.bots = room.bots.filter(x => x !== b.botId); addMsg(room, { from: 'sys', text: `${(BOTS.find(x => x.id === b.botId) || {}).name || '봇'}이(가) 나갔어요` }); return json(res, 200, { ok: true }); }
+  if (act === 'kick') { if (b.botId === 'sched') room.schedAuto = false; room.bots = room.bots.filter(x => x !== b.botId); addMsg(room, { from: 'sys', text: `${(BOTS.find(x => x.id === b.botId) || {}).name || '봇'}이(가) 나갔어요` }); return json(res, 200, { ok: true }); }
   if (act === 'rename') { room.name = str(b.name, 40) || room.name; save(); emit('room', { roomId: room.id }, org.id); return json(res, 200, { ok: true }); }
   if (act === 'link') { room.linkCode = code6(); save(); return json(res, 200, { code: room.linkCode, username: tgUsername }); }
   if (act === 'unlink') { if (room.tgChatId) tgSend(room.tgChatId, '웹앱에서 연결을 해제했어요.'); room.tgChatId = null; room.tgTitle = null; addMsg(room, { from: 'sys', text: '텔레그램 연결이 해제됐어요' }); return json(res, 200, { ok: true }); }
@@ -3070,11 +3114,26 @@ function kbExport(org, format) {
 
 // ---------- 출퇴근 봇 ----------
 // 기록·거부 모두 영구 기록(archive/<기업>/att-*.jsonl)에도 남김
+// 휴가·반차를 일정표에 적음 ("이수진 휴가", 담당 이수진). 종류가 바뀌면 고치고, 취소하거나 출근해서 휴가가 지워지면 일정도 지움. AI·토큰을 쓰지 않음
+// 담당이 있어 회사 휴무(SCHED.holidayOn)로 보지 않음. 무단 결근은 적지 않음 (일정표는 링크로 로그인 없이 볼 수 있음)
+function schedLeave(org, key, date) {
+  const l = ATT.leaveOn(org.att, key, date), want = l && l.type !== 'absent' ? `${l.name} ${ATT.LEAVE[l.type]}` : '', tag = key + '|' + date;
+  if (!want && !org.sched) return;
+  const sc = ensureSched(org), it = sc.items.find(x => x.att === tag);
+  if (!want ? !it : it && it.title === want && it.status !== 'cancelled') return;
+  const op = !want ? { op: 'delete', id: it.id } : it ? { op: 'update', id: it.id, title: want } : { op: 'add', title: want, start: date, end: date, owner: l.name };
+  if (want && it && it.title === want) op.op = 'restore'; // 일정표에서 취소해 둔 것
+  const r = SCHED.applyOps(sc, [op], '출퇴근 봇', 'auto', { allowDelete: true });
+  if (!r.applied.length) return;
+  if (op.op === 'add') sc.items.find(x => x.id === r.applied[0].id).att = tag;
+  save(); emit('sched', {}, org.id);
+}
 function attendDo(org, who, action, ip, via) {
   org.att = org.att || { ips: [], records: [], denied: [] };
   const r = ATT.act(org.att, who, action, ip, via);
   if (r.code !== 'unset') KB.append(org.id, 'att', { at: Date.now(), op: r.ok ? action : 'denied', action, key: who.key, name: who.name, ip: ATT.normIp(ip), via, ok: r.ok, already: !!r.already, rec: r.rec ? ATT.view(r.rec) : undefined });
   save(); emit('att', {}, org.id);
+  if (r.ok) schedLeave(org, who.key, ATT.dayK(Date.now()));
   return r;
 }
 if (!S.attLinks) S.attLinks = {}; // 텔레그램용 일회성 확인 링크 { token: { orgId, roomId, key, name, action, exp } }
@@ -3094,7 +3153,7 @@ async function attendFromRoom(room, org, bot, text, ctx) {
   }
   if (ctx.source !== 'telegram') { // 웹앱: 이 요청의 접속 IP로 바로 확인
     const r = attendDo(org, { key: 'u:' + ctx.uid, name: ctx.author, kind: 'web' }, action, ctx.ip, 'web');
-    return say(r.msg);
+    return addMsg(room, { from: bot.id, text: r.msg }); // 단톡에는 알리지 않음
   }
   // 텔레그램은 접속 IP를 알 수 없음 → 본인에게만 1:1로 링크를 보내고, 사무실 네트워크에서 그 링크를 열어 누르게 함
   const noDm = () => tgSend(ctx.chatId || room.tgChatId, `${ctx.author}님에게 1:1 메시지를 보낼 수 없어요. 먼저 @${tgUsername} 와(과) 1:1 대화를 열고 /start 를 보낸 뒤, 다시 "${action === 'in' ? '출근' : '퇴근'}"이라고 보내 주세요.`);
@@ -3123,10 +3182,10 @@ if (!S.attCodes) S.attCodes = {};
 if (!S.attGeo) S.attGeo = {};
 const ATT_GEO_MIN = 5, ATT_CODE_MIN = 30, GEO_BTN = '📍 내 위치 보내기', GEO_CANCEL = '취소';
 const userByTg = uid => uid ? S.users.find(u => u.tgUid === uid) : null;
-function attLink(x) {
+function attLink(x, mins = ATT_CODE_MIN) {
   for (const k in S.attCodes) if (S.attCodes[k].exp < Date.now()) delete S.attCodes[k];
   const code = 'A' + crypto.randomBytes(5).toString('hex').toUpperCase().slice(0, 9);
-  S.attCodes[code] = { ...x, exp: Date.now() + ATT_CODE_MIN * 6e4 }; save();
+  S.attCodes[code] = { ...x, exp: Date.now() + mins * 6e4 }; save();
   return `https://t.me/${tgUsername}?start=${code}`;
 }
 function addSite(org, s, by) {
@@ -3142,12 +3201,150 @@ const geoDone = (chatId, text) => tg('sendMessage', { chat_id: chatId, text, rep
 async function askGeo(uid, x) {
   S.attGeo[uid] = { ...x, exp: Date.now() + ATT_GEO_MIN * 6e4 }; save();
   const what = x.op === 'site' ? `「${x.name}」 위치를 정할게요. 지금 사무실에 계실 때` : `${x.name}님 ${x.action === 'in' ? '출근' : '퇴근'} 확인이에요.`;
-  const j = await tg('sendMessage', { chat_id: uid, text: `${what} 아래 「${GEO_BTN}」를 눌러 주세요 (${ATT_GEO_MIN}분 안, 휴대폰에서).${x.op === 'site' ? '' : '\n보낸 위치는 사무실과의 거리를 재는 데만 쓰고, 함께봇에는 거리만 남겨요.'}`,
+  const j = await tg('sendMessage', { chat_id: uid, text: `${what} 아래 「${GEO_BTN}」를 눌러 주세요 (${ATT_GEO_MIN}분 안, 휴대폰에서).${x.op === 'site' ? '' : '\n보낸 위치(GPS)를 등록된 사무실과 비교해 정상·비정상으로 기록해요. GPS 값은 출퇴근 기록에 저장되고 본인과 기업 대표가 볼 수 있어요.'}`,
     reply_markup: { keyboard: [[{ text: GEO_BTN, request_location: true }], [{ text: GEO_CANCEL }]], resize_keyboard: true, one_time_keyboard: true } });
   if (j && j.ok) return true;
   delete S.attGeo[uid]; save(); return false;
 }
+// 단톡에 보낸 알림의 링크: 여러 사람이 쓰므로 지우지 않고 시간이 지나면 끝남. 누른 사람의 1:1 대화에서 출근·퇴근 확인
+async function attRoomCode(msg, c) {
+  const room = roomById(c.roomId), org = orgById(c.orgId), uid = msg.from.id;
+  if (c.exp < Date.now() || !room || !org || room.orgId !== org.id || !room.bots.includes('attend')) return tgSend(msg.chat.id, '시간이 지난 출퇴근 링크예요. 단톡에 "출근" 또는 "퇴근"이라고 보내 주세요.');
+  return attendFromRoom(room, org, botById('attend'), c.action === 'in' ? '출근' : '퇴근', { author: msg.from.first_name || '텔레그램 사용자', tgUid: uid, source: 'telegram', chatId: msg.chat.id });
+}
+// 매일 정한 시각(한국 시간)에 연결한 직원의 1:1 대화로 링크를 보냄. 앞의 것을 누르지 않은(기록이 없는) 사람에게만 다음 것을 보냄
+//   9:00 출근 → 10:00 오전 반차 → 13:00 급휴가 → 18:00 무단 결근으로 기록 / 출근한 사람: 18:00 퇴근·야근 → (야근을 누른 사람) 21:00 야근 퇴근. 18:00 전에 퇴근하면 /attend
+// 단톡에는 누가 안 눌렀는지 알 수 없어 9:00·18:00만 보냄. 서버가 꺼져 있었으면 30분 안에 켜졌을 때만 늦게 보냄. org.att.reminded = { 순서: 날짜 }
+const ATT_REMIND = [
+  { id: 'in', min: 9 * 60, group: '출근', who: (r, l) => !r && !l, text: '출근 시간이에요. 사무실에서 [출근하기]를 눌러 주세요. 오늘 쉬시면 아래에서 골라 주세요.', btns: [['출근하기', 'in'], ['오전 반차', 'am'], ['오후 반차', 'pm'], ['휴가', 'off']] },
+  { id: 'am', min: 10 * 60, who: (r, l) => !r && !l, text: '아직 출근 기록이 없어요. 오전 반차면 [오전 반차]를, 출근했으면 [출근하기]를 눌러 주세요.', btns: [['오전 반차', 'am'], ['출근하기', 'in']] },
+  { id: 'day', min: 13 * 60, who: (r, l) => !r && !l, text: '아직 출근 기록이 없어요. 오늘 쉬시면 [급휴가]를, 출근했으면 [출근하기]를 눌러 주세요.', btns: [['급휴가', 'day'], ['출근하기', 'in']] },
+  { id: 'lnk', min: 17 * 60 }, // 출근 링크를 끈 사람에게 꺼져 있다고 알림 (평일, 쉬는 날·휴가 제외)
+  { id: 'out', min: 18 * 60, group: '퇴근', who: (r, l) => r && !r.out && !r.ot && !ATT.isOff(l), text: '퇴근 시간이에요. 사무실에서 나가기 전에 [퇴근하기]를, 야근이면 [야근]을 눌러 주세요.', btns: [['퇴근하기', 'out'], ['야근', 'ot']] },
+  { id: 'otout', min: 21 * 60, who: (r, l) => r && r.ot && (!r.out || r.ot.after) && !ATT.isOff(l), text: '야근 퇴근 시간이에요. 사무실에서 나가기 전에 아래 [야근 퇴근하기]를 눌러 주세요.', btns: [['야근 퇴근하기', 'out']] },
+], ATT_REMIND_LATE = 30;
+// 쉬는 날(일정표의 휴무·공휴일)에는 출근·반차·휴가 링크와 무단 결근이 없고, 그날 출근한 사람에게만 퇴근·야근 링크를 보냄
+// 공휴일 목록이 없는 해에는 무단 결근을 기록하지 않음
+// 무단 결근은 평일에, 그날 13:00 알림이 실제로 전달된 사람만 (서버가 꺼져 있었거나 알림을 못 받은 사람이 결근이 되지 않게). att.asked = { key: 날짜 }
+// 출근 링크를 스스로 끈 사람은 17:00 알림이 전달됐으면 기록 (일정표의 출근 시간이 17:00 뒤면 제외)
+// 일정표에 본인 휴가·반차를 올린 사람은 결근이 아니라 그 휴가로 기록
+// 본인에게만 알리고 단톡·기업방에는 올리지 않음
+async function attAbsent(org, u, today, now) {
+  const att = org.att, key = 'u:' + u.id;
+  if (SCHED.holidayOn(org.sched, today) || [0, 6].includes(new Date(now + 9 * 36e5).getUTCDay()) || ATT.recOn(att, key, today) || ATT.leaveOn(att, key, today)) return;
+  const pl = SCHED.personLeave(org.sched, u.name, today);
+  if (pl) { att.leaves = [...(att.leaves || []), { date: today, key, name: u.name, type: pl, at: now }]; KB.append(org.id, 'att', { at: Date.now(), op: 'leave', type: pl, date: today, key, name: u.name, via: 'sched' }); save(); emit('att', {}, org.id); return; }
+  if (today > SCHED.HOLIDAYS_UNTIL || (att.asked || {})[key] !== today) return;
+  att.leaves = [...(att.leaves || []), { date: today, key, name: u.name, type: 'absent', at: now }];
+  KB.append(org.id, 'att', { at: Date.now(), op: 'absent', date: today, key, name: u.name, via: 'auto' }); save(); emit('att', {}, org.id);
+  await tg('sendMessage', { chat_id: u.tgUid, text: `[출퇴근 봇]\n${u.name}님, 오늘(${today}) 출근·반차·휴가 기록이 없어 무단 결근으로 기록했어요.\n사정이 있었다면 기업 대표에게 취소를 요청해 주세요.` });
+}
+// 기업 로그: 직원이 출근 링크를 켜고 끈 기록 (org.att.log, 영구 기록에도)
+function attLog(org, u, text, via) {
+  org.att = org.att || { ips: [], records: [], denied: [] };
+  org.att.log = [...(org.att.log || []), { at: Date.now(), key: 'u:' + u.id, name: u.name, text, via }].slice(-500);
+  KB.append(org.id, 'att', { at: Date.now(), op: 'log', key: 'u:' + u.id, name: u.name, text, via }); save(); emit('att', {}, org.id);
+}
+// user.attLinkOff: 출근 쪽 링크(출근·반차·급휴가)만 받지 않음. "출근"·/attend로 직접 하는 것과 퇴근·야근 링크는 그대로
+function setAttLink(org, u, on, via) {
+  if (!!u.attLinkOff === !on) return false;
+  u.attLinkOff = !on; attLog(org, u, on ? '출근 링크 켬' : '출근 링크 끔', via); return true;
+}
+const hmMin = m => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+// 반차·휴가·야근 버튼에는 날짜를 넣어, 지난 알림을 눌러 다른 날에 기록되지 않게 함
+const attBtn = (t, a, date) => ({ text: t, callback_data: a === 'in' || a === 'out' ? 'at|' + a : `at|${a}|${date}` });
+// 오늘 바꿀 수 있는 것: 지금 것을 뺀 반차·휴가와 취소. 무단 결근이 된 뒤에는 대표만
+function leaveBtns(org, key, date) {
+  const l = ATT.leaveOn(org.att, key, date);
+  if (l && l.type === 'absent') return [];
+  return [...[['오전 반차', 'am'], ['오후 반차', 'pm'], ['휴가', 'off']].filter(x => !l || x[1] !== l.type), ...(l ? [[`${l.type === 'am' || l.type === 'pm' ? '반차' : '휴가'} 취소`, 'xl']] : [])];
+}
+const linkBtn = u => u.attLinkOff ? { text: '출근 링크 켜기', callback_data: 'at|link|on' } : { text: '출근 링크 끄기', callback_data: 'at|link|off' };
+const otBtns = (org, key, date) => { const r = ATT.recOn(org.att, key, date); return !r || ATT.isOff(ATT.leaveOn(org.att, key, date)) ? [] : [r.ot ? ['야근 취소', 'xo'] : ['야근', 'ot']]; };
+async function attSend(org, u, slot, today, note = '') {
+  return tg('sendMessage', { chat_id: u.tgUid, text: `[출퇴근 봇]\n${u.name}님, ${slot.text}${note}`, reply_markup: { inline_keyboard: (slot.btns.length > 2 ? [slot.btns.slice(0, 1), slot.btns.slice(1)] : [slot.btns]).map(row => row.map(([t, a]) => attBtn(t, a, today))) } });
+}
+// 일정표에 출근 시간을 정한 사람: 그날 그 시간에 출근 링크 (주말·공휴일에도). org.att.timed = { key: '날짜|분' } — 시간을 다시 정하면 새 시간에 또 보냄
+async function attTimed(now, today, min) {
+  const slot = ATT_REMIND.find(x => x.id === 'in');
+  for (const org of S.orgs) if (org.sched && org.att && org.att.sites && org.att.sites.length) for (const u of S.users.filter(x => x.orgId === org.id && x.tgUid && !x.attLinkOff)) {
+    const t = SCHED.workTime(org.sched, u.name, today), key = 'u:' + u.id, mark = today + '|' + t;
+    if (SCHED.personLeave(org.sched, u.name, today) === 'off') continue;
+    if (t == null || min < t || min >= t + ATT_REMIND_LATE || (org.att.timed || {})[key] === mark) continue;
+    org.att.timed = { ...org.att.timed, [key]: mark }; save();
+    if (slot.who(ATT.recOn(org.att, key, today), ATT.leaveOn(org.att, key, today))) await attSend(org, u, slot, today, `\n(일정표에 정한 출근 시간 ${hmMin(t)})`);
+  }
+}
+async function attTick() {
+  if (!tgUsername) return;
+  const now = nowMs(), today = ATT.dayK(now), k = new Date(now + 9 * 36e5), min = k.getUTCHours() * 60 + k.getUTCMinutes();
+  await attTimed(now, today, min);
+  const slot = ATT_REMIND.find(x => min >= x.min && min < x.min + ATT_REMIND_LATE);
+  if (!slot) return;
+  for (const org of S.orgs) {
+    const att = org.att, geo = !!(att && att.sites && att.sites.length);
+    if (!geo && !(att && att.ips && att.ips.length)) continue;
+    if ((att.reminded || {})[slot.id] === today) continue;
+    att.reminded = { ...att.reminded, [slot.id]: today }; save(); // 먼저 적어 두 번 보내지 않게
+    const off = SCHED.holidayOn(org.sched, today);
+    if (off && ['in', 'am', 'day'].includes(slot.id)) continue;
+    const linked = geo ? S.users.filter(x => x.orgId === org.id && x.tgUid) : [];
+    if (slot.id === 'lnk') {
+      if (!off && ![0, 6].includes(k.getUTCDay())) for (const u of linked.filter(x => x.attLinkOff)) {
+        const key = 'u:' + u.id, rec = ATT.recOn(att, key, today), t = SCHED.workTime(org.sched, u.name, today);
+        if (ATT.isOff(ATT.leaveOn(att, key, today)) || SCHED.personLeave(org.sched, u.name, today) === 'off') continue;
+        const none = !rec && !ATT.leaveOn(att, key, today) && !SCHED.personLeave(org.sched, u.name, today) && !(t > 17 * 60) && today <= SCHED.HOLIDAYS_UNTIL;
+        const j = await tg('sendMessage', { chat_id: u.tgUid, text: `[출퇴근 봇]\n${u.name}님, 출퇴근 링크가 꺼져 있어요. 링크를 받으려면 [출근 링크 켜기]를 눌러 다시 켜야 해요.${none ? '\n오늘 출근·반차·휴가 기록이 없어요. 오후 6시까지 기록이 없으면 무단 결근으로 기록돼요.' : ''}`, reply_markup: { inline_keyboard: [[linkBtn(u)], ...(none ? [[['출근하기', 'in'], ['휴가', 'off']].map(([x, a]) => attBtn(x, a, today))] : [])] } });
+        if (none && j && j.ok) { att.asked = { ...att.asked, [key]: today }; save(); }
+      }
+      continue;
+    }
+    for (const u of linked) {
+      if (slot.id === 'out') await attAbsent(org, u, today, now);
+      if (['in', 'am', 'day'].includes(slot.id)) {
+        if (u.attLinkOff) continue;
+        const pl = SCHED.personLeave(org.sched, u.name, today); // 일정표에 올린 본인 휴가
+        if (pl === 'off' || pl === 'am' || (pl === 'pm' && slot.id !== 'in')) continue;
+        const t = SCHED.workTime(org.sched, u.name, today); // 시간을 정한 사람: 9시 링크 대신 그 시간에, 반차·급휴가는 출근 시간에서 1시간이 지난 것만
+        if (t != null && (slot.id === 'in' || slot.min < t + 60)) continue;
+      }
+      if (!slot.who(ATT.recOn(att, 'u:' + u.id, today), ATT.leaveOn(att, 'u:' + u.id, today))) continue;
+      const j = await attSend(org, u, slot, today, slot.id === 'day' && ![0, 6].includes(k.getUTCDay()) && today <= SCHED.HOLIDAYS_UNTIL ? '\n오후 6시까지 아무 기록이 없으면 무단 결근으로 기록돼요.' : '');
+      if (slot.id === 'day' && j && j.ok) { att.asked = { ...att.asked, ['u:' + u.id]: today }; save(); }
+    }
+    if (slot.group && !off) for (const room of S.rooms.filter(r => r.orgId === org.id && r.bots.includes('attend') && r.tgChatId && !botOff(r, 'attend') && !linked.some(u => u.tgUid === r.tgChatId))) {
+      const away = slot.id !== 'in' ? [] : ['off', 'am', 'pm'].map(t => [ATT.LEAVE[t], (att.leaves || []).filter(l => l.date === today && (l.type === t || (t === 'off' && l.type === 'day'))).map(l => l.name).concat(S.users.filter(u => u.orgId === org.id && !ATT.leaveOn(att, 'u:' + u.id, today) && SCHED.personLeave(org.sched, u.name, today) === t).map(u => u.name))]).filter(x => x[1].length).map(([t, n]) => `오늘 ${t}: ${n.join(', ')}`);
+      const word = slot.group, url = attLink({ op: 'room', orgId: org.id, roomId: room.id, action: slot.id }, 8 * 60);
+      await tg('sendMessage', { chat_id: room.tgChatId, text: `[출퇴근 봇]\n${word} 시간이에요. 아래 링크를 누르고 1:1 대화에서 「시작」을 눌러 ${word}을 확인해 주세요.${away.length ? '\n\n' + away.join('\n') : ''}`, reply_markup: { inline_keyboard: [[{ text: word + '하기', url }]] } });
+    }
+  }
+}
+// [오전 반차]·[오후 반차]·[휴가]·[급휴가]·[야근]·[취소] 버튼
+async function attDayButton(cq, act, date) {
+  const chatId = cq.message && cq.message.chat.id, user = userByTg(cq.from.id), org = user && orgById(user.orgId), now = nowMs();
+  if (!chatId) return;
+  if (!org || !org.att) return tgSend(chatId, '함께봇 계정과 연결되지 않은 텔레그램이에요. 웹앱 「출퇴근」의 [텔레그램 연결]을 눌러 주세요.');
+  if (date !== ATT.dayK(now)) return tgSend(chatId, `${date}에 보낸 버튼이라 기록하지 않았어요. 지난 날의 정정은 운영 기관에 요청해 주세요.`);
+  const who = { key: 'u:' + user.id, name: user.name };
+  const r = act === 'ot' ? ATT.setOvertime(org.att, who, now) : act === 'xo' ? ATT.cancelOvertime(org.att, who, now) : act === 'xl' ? ATT.cancelLeave(org.att, who, now) : ATT.setLeave(org.att, who, act, now);
+  if (r.ok && !r.already) {
+    KB.append(org.id, 'att', { at: Date.now(), op: act === 'xl' ? 'leave-cancel' : act === 'ot' ? 'overtime' : act === 'xo' ? 'overtime-cancel' : 'leave', type: r.type || act, date, key: who.key, name: who.name, via: 'telegram' });
+    save(); emit('att', {}, org.id);
+    schedLeave(org, who.key, date);
+    const room = S.rooms.find(x => x.orgId === org.id && x.bots.includes('attend'));
+    if (room) addMsg(room, { from: 'attend', text: r.msg });
+    // 단톡에는 휴가·반차(와 그 취소)만 알림. 출근·퇴근·야근·무단 결근은 본인 1:1과 웹 기업방·기록 화면에만
+    const what = ATT.LEAVE[r.type || act];
+    if (what) for (const g of S.rooms.filter(x => x.orgId === org.id && x.bots.includes('attend') && x.tgChatId < 0 && !botOff(x, 'attend'))) tgSend(g.tgChatId, `[출퇴근 봇]\n${user.name}님 오늘 ${what}${act === 'xl' ? ' 취소' : ''}`);
+  }
+  const inNow = !!ATT.recOn(org.att, who.key, date);
+  const more = !r.ok ? (act === 'xl' ? [['출근하기', 'in']] : null) : act === 'ot' ? [['퇴근하기', 'out'], ['야근 취소', 'xo']] : act === 'xo' ? [['야근', 'ot']] : act === 'xl' ? [['출근하기', 'in']] : act === 'am' || act === 'pm' ? [inNow ? ['퇴근하기', 'out'] : ['출근하기', 'in'], ['반차 취소', 'xl']] : [['휴가 취소', 'xl']];
+  const tip = !r.ok || r.already ? '' : act === 'ot' ? `\n${r.after ? '계속 일하시면 나가실 때 [퇴근하기]를 다시 눌러 주세요. 퇴근 시각이 그때로 바뀌어요.' : '나가실 때 [퇴근하기]를 눌러 주세요.'} 오후 9시에도 야근 퇴근 링크를 보내 드려요.` : act === 'am' && !inNow ? '\n오후에 사무실에 도착하면 [출근하기]를 눌러 주세요.' : act === 'pm' ? (inNow ? '\n나가실 때 [퇴근하기]를 눌러 주세요.' : '\n오전에 사무실에 도착하면 [출근하기]를, 나가실 때 "퇴근"을 보내 주세요.') : '';
+  return tg('sendMessage', { chat_id: chatId, text: r.msg + tip, ...(more ? { reply_markup: { inline_keyboard: [more.map(([t, a]) => attBtn(t, a, date))] } } : {}) });
+}
+setInterval(() => attTick().catch(e => console.error(e)), +process.env.ATT_TICK_MS || 20000).unref();
 async function attCode(msg, code) {
+  if (S.attCodes[code] && S.attCodes[code].op === 'room') return attRoomCode(msg, S.attCodes[code]);
   const c = S.attCodes[code], uid = msg.from.id, user = c && userById(c.userId), org = c && orgById(c.orgId);
   if (!c || c.exp < Date.now() || !user || !org || user.orgId !== org.id) return tgSend(msg.chat.id, '없거나 시간이 지난 링크예요. 웹앱 「출퇴근」에서 다시 눌러 주세요.');
   if (c.op === 'site' && !isOwner(user)) return tgSend(msg.chat.id, '사무실 위치는 기업 대표 계정만 정할 수 있어요.');
@@ -3155,7 +3352,7 @@ async function attCode(msg, code) {
   if (c.op === 'site' && !user.tgUid && !userByTg(uid)) { user.tgUid = uid; save(); emit('att', {}, org.id); } // 대표 본인의 링크이므로 출퇴근 계정도 함께 연결
   if (c.op === 'site') return askGeo(uid, { op: 'site', orgId: org.id, userId: user.id, name: c.name, radius: c.radius });
   for (const u of S.users) if (u.tgUid === uid) u.tgUid = null;
-  user.tgUid = uid; user.attOff = false; save(); emit('att', {}, org.id);
+  user.tgUid = uid; save(); emit('att', {}, org.id);
   return tgSend(msg.chat.id, `${user.name}님(${org.name}) 계정과 연결했어요.\n이제 이 대화에 "출근" 또는 "퇴근"이라고 보내고 위치를 보내면 기록돼요.`);
 }
 // 1:1 대화에서 출퇴근에 해당하는 메시지면 처리하고 true
@@ -3173,38 +3370,45 @@ async function attPrivate(msg) {
       if (!isOwner(owner) || owner.orgId !== org.id || ((org.att || {}).sites || []).length >= ATT.SITE_MAX) { delete S.attGeo[uid]; save(); await geoDone(chatId, '사무실 위치를 정할 수 없어요. 웹앱에서 다시 확인해 주세요.'); return true; }
       if (loc.acc > 100) { await tgSend(chatId, `위치가 정확하지 않아요 (오차 약 ${ATT.distText(loc.acc)}). 창가나 밖에서 다시 보내 주세요.`); return true; }
       delete S.attGeo[uid]; addSite(org, { name: g.name, radius: g.radius, lat: loc.lat, lng: loc.lng }, `${owner.name} (대표)`);
-      await geoDone(chatId, `「${g.name}」 위치를 정했어요. 여기서 ${g.radius}m 안에서만 출근·퇴근이 기록돼요.${owner.tgUid === uid ? `\n이 텔레그램은 ${owner.name}님 계정과 연결돼 있어요. "출근"이나 /attend 를 보내면 돼요.` : ''}`); return true;
+      await geoDone(chatId, `「${g.name}」 위치를 정했어요. 여기서 ${g.radius}m 안이면 정상 출퇴근으로 기록돼요.${owner.tgUid === uid ? `\n이 텔레그램은 ${owner.name}님 계정과 연결돼 있어요. "출근"이나 /attend 를 보내면 돼요.` : ''}`); return true;
     }
     const r = ATT.actGeo(org.att, { key: g.key, name: g.name, kind: g.kind }, g.action, loc);
-    if (r.where) KB.append(org.id, 'att', { at: Date.now(), op: r.ok ? g.action : 'denied', action: g.action, key: g.key, name: g.name, ...r.where, via: 'telegram-gps', ok: r.ok, already: !!r.already, rec: r.rec ? ATT.view(r.rec) : undefined });
-    if (r.code === 'acc' || r.code === 'far') { save(); emit('att', {}, org.id); await tgSend(chatId, r.msg); return true; } // 시간 안에는 다시 보낼 수 있음
+    if (r.where) KB.append(org.id, 'att', { at: Date.now(), op: r.ok ? g.action : 'denied', action: g.action, key: g.key, name: g.name, ...r.where, bad: !!r.bad, via: 'telegram-gps', ok: r.ok, already: !!r.already, rec: r.rec ? ATT.view(r.rec) : undefined });
+    if (r.code === 'acc') { save(); emit('att', {}, org.id); await tgSend(chatId, r.msg); return true; } // 시간 안에는 다시 보낼 수 있음
     delete S.attGeo[uid]; save(); emit('att', {}, org.id);
+    if (r.ok) schedLeave(org, g.key, ATT.dayK(Date.now()));
     if (r.ok && !r.already) {
       const room = S.rooms.find(x => x.id === g.roomId && x.orgId === org.id) || S.rooms.find(x => x.orgId === org.id && x.bots.includes('attend'));
-      if (room) { addMsg(room, { from: 'attend', text: r.msg }); if (room.tgChatId && room.tgChatId !== chatId) tgSend(room.tgChatId, `[출퇴근 봇]\n${r.msg}`); }
+      if (room) addMsg(room, { from: 'attend', text: r.msg });
     }
-    await geoDone(chatId, r.msg + (r.ok && r.where && !r.already ? `\n(${r.where.site}에서 약 ${ATT.distText(r.where.dist)})` : '')); return true;
+    await geoDone(chatId, r.msg + (r.ok && r.where && !r.already ? `\n${r.bad ? '비정상' : '정상'} · ${r.where.site}에서 약 ${ATT.distText(r.where.dist)}${r.bad ? `\n등록된 사무실 위치 밖이에요. ${g.action === 'in' ? '사무실에 도착해서 다시 "출근"을 보내면 정상으로 바뀌어요' : '사무실에서 다시 "퇴근"을 보내면 정상으로 바뀌어요'}. 이곳이 근무지가 맞으면 대표에게 위치 저장을 요청해 주세요.` : ''}` : ''));
+    if (r.ok && g.action === 'out' && userByTg(uid) && g.key === 'u:' + userByTg(uid).id) { // 퇴근한 뒤에도 야근으로
+      const td = ATT.dayK(nowMs()), bs = otBtns(org, g.key, td);
+      if (bs.length) await tg('sendMessage', { chat_id: chatId, text: bs[0][1] === 'ot' ? '오늘 야근으로 바꾸려면 [야근]을 눌러 주세요. 나중에는 /attend 에서 바꿀 수 있어요.' : '오늘 야근으로 기록돼 있어요. 야근이 아니면 [야근 취소]를 눌러 주세요.', reply_markup: { inline_keyboard: [bs.map(([t, a]) => attBtn(t, a, td))] } });
+    }
+    if (r.ok && g.action === 'in' && userByTg(uid) && g.key === 'u:' + userByTg(uid).id) { // 출근한 뒤에도 바꿀 수 있게
+      const td = ATT.dayK(nowMs()), bs = leaveBtns(org, g.key, td);
+      if (bs.length) await tg('sendMessage', { chat_id: chatId, text: '오늘 반차나 휴가로 바꾸려면 아래에서 골라 주세요. 나중에는 /attend 에서 바꿀 수 있어요.\n퇴근 링크는 오후 6시에 보내 드려요. 그 전에 퇴근하려면 /attend 를 보내고 [퇴근]을 눌러 주세요.', reply_markup: { inline_keyboard: [bs.map(([t, a]) => attBtn(t, a, td))] } });
+    }
+    return true;
   }
   if (g && text === GEO_CANCEL) { delete S.attGeo[uid]; save(); await geoDone(chatId, '취소했어요.'); return true; }
   if (g && text.replace(/\s/g, '') === GEO_BTN.replace(/\s/g, '')) { await tgSend(chatId, '이 기기에서는 위치를 보낼 수 없어요. 휴대폰 텔레그램에서 눌러 주세요.'); return true; }
   // "/attend", "/attend 출근", "/in", "출근" — 어르신으로 연결된 대화에서도 이야기 봇보다 먼저 받음
   const cm = text.match(/^\/(attend|in|out)(?:@\w+)?(?:\s+([\s\S]*))?$/i), cmd = cm && cm[1].toLowerCase();
   const action = cmd === 'in' || cmd === 'out' ? cmd : ATT.actionOf(cmd ? cm[2] : text);
-  if ((!action && !cmd) || roomByChat(chatId)) return false;
-  if (cmd === 'attend' && END_RE.test((cm[2] || '').trim())) {
-    delete S.attGeo[uid]; if (user) user.attOff = true; save();
-    await geoDone(chatId, user ? '출퇴근 봇을 끝냈어요. 이제 "출근"·"퇴근"이라고 보내도 기록하지 않아요.\n다시 쓰려면 /attend 를 보내 주세요.' : '출퇴근 봇을 쓰고 있지 않아요.'); return true;
-  }
-  if (user && user.attOff) {
-    if (!cmd) { await tgSend(chatId, '출퇴근 봇을 끝낸 상태라 기록하지 않았어요. 다시 쓰려면 /attend 를 보내 주세요.'); return true; }
-    user.attOff = false; save();
+  if ((!action && !cmd) || (roomByChat(chatId) && !msg.btn)) return false; // 방과 연결된 1:1 대화의 글은 방에서 처리, 버튼은 여기서
+  if (cmd === 'attend' && END_RE.test((cm[2] || '').trim())) { // 출퇴근 봇은 끝낼 수 없음
+    const had = S.attGeo[uid]; if (had) { delete S.attGeo[uid]; save(); await geoDone(chatId, '위치 보내기를 취소했어요.'); }
+    await tg('sendMessage', { chat_id: chatId, text: ATT_NO_END, ...(user ? { reply_markup: { inline_keyboard: [[linkBtn(user)]] } } : {}) }); return true;
   }
   const org = user && orgById(user.orgId);
   if (!org) { await tgSend(chatId, '출퇴근을 쓰려면 함께봇 계정과 이 텔레그램을 한 번 연결해야 해요.\n컴퓨터에서 함께봇에 로그인 → 「출퇴근」 상자의 [텔레그램 연결] → 나온 링크를 열고 「시작」을 눌러 주세요.\n회사 단톡이 함께봇과 연결돼 있으면 단톡에 "출근"이라고 보내도 돼요.'); return true; }
   if (!org.att || !org.att.sites || !org.att.sites.length) { await tgSend(chatId, '기업 대표가 아직 사무실 위치를 정하지 않았어요. 대표 계정의 「출퇴근 → 기록 보기」에서 정할 수 있어요.'); return true; }
   if (!action) {
+    const td = ATT.dayK(nowMs()), rest = leaveBtns(org, 'u:' + user.id, td), ots = otBtns(org, 'u:' + user.id, td);
     const rec = (org.att.records || []).find(x => x.key === 'u:' + user.id && x.date === ATT.dayK(Date.now()));
-    await tg('sendMessage', { chat_id: chatId, text: `${user.name}님 (${org.name})\n${rec ? `오늘 출근 ${ATT.hm(rec.in.at)}${rec.out ? ` · 퇴근 ${ATT.hm(rec.out.at)}` : ''}` : '오늘 출근 기록이 없어요.'}`, reply_markup: { inline_keyboard: [[{ text: '출근', callback_data: 'at|in' }, { text: '퇴근', callback_data: 'at|out' }]] } });
+    await tg('sendMessage', { chat_id: chatId, text: `${user.name}님 (${org.name})\n${rec ? `오늘 출근 ${ATT.hm(rec.in.at)}${rec.out ? ` · 퇴근 ${ATT.hm(rec.out.at)}` : ''}${ATT.tagOf(org.att, rec) ? ` (${ATT.tagOf(org.att, rec)})` : ''}` : ATT.leaveOn(org.att, 'u:' + user.id, ATT.dayK(Date.now())) ? `오늘 ${ATT.LEAVE[ATT.leaveOn(org.att, 'u:' + user.id, ATT.dayK(Date.now())).type]}` : '오늘 출근 기록이 없어요.'}`, reply_markup: { inline_keyboard: [[{ text: '출근', callback_data: 'at|in' }, { text: '퇴근', callback_data: 'at|out' }], ...[rest, ots].filter(x => x.length).map(row => row.map(([t, a]) => attBtn(t, a, td))), [linkBtn(user)]] } });
     return true;
   }
   await askGeo(uid, { op: 'att', orgId: org.id, roomId: null, key: 'u:' + user.id, name: user.name, kind: 'web', action });
@@ -3229,7 +3433,7 @@ async function handleAttLink(req, res, token) {
   if (r.ok) {
     delete S.attLinks[token]; save();
     const room = S.rooms.find(x => x.id === l.roomId);
-    if (room && !r.already) { addMsg(room, { from: 'attend', text: r.msg }); if (room.tgChatId) tgSend(room.tgChatId, `[출퇴근 봇]\n${r.msg}`); }
+    if (room && !r.already) addMsg(room, { from: 'attend', text: r.msg });
   }
   res.writeHead(r.ok ? 200 : 403, CONSENT_HEADERS);
   return res.end(attLinkPage(l, r.msg, r.ok));

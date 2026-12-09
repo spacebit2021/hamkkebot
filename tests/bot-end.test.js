@@ -34,8 +34,8 @@ function mk() { let ck = ''; return (p, bd) => new Promise(res => { const q = ht
   await say(P, '/mkt 끝'); chk('이미 끝낸 봇', last(P).includes('지금 쓰고 있지 않아요'));
   await say(P, '/mkt'); chk('/mkt → 다시 시작 (토큰 안 씀)', last(P).includes('다시 시작했어요') && ai === 1);
   await say(P, '/end'); chk('/end → 출퇴근 봇만 빼고 모두 끝냄', last(P).includes('/mkt') && last(P).includes('/sched') && !last(P).includes('/attend'));
-  await say(P, '/mkt end'); await say(P, '/attend end'); const n = ai; await say(P, '아무 말이나 해 봅니다'); chk('모두 끝낸 뒤에는 AI를 부르지 않고 안내', ai === n && last(P).includes('모두 끝낸 상태'));
-  await say(P, '출근'); chk('출퇴근 봇을 끝낸 상태의 "출근" → 기록하지 않았다고 알림', last(P).includes('기록하지 않았어요'));
+  await say(P, '/attend end'); chk('출퇴근 봇은 끝낼 수 없음', last(P).includes('끝낼 수 없어요')); const n = ai; await say(P, '아무 말이나 해 봅니다'); chk('모두 끝낸 뒤에는 AI를 부르지 않고 안내', ai === n && last(P).includes('모두 끝낸 상태'));
+  await say(P, '출근'); chk('다른 봇을 모두 끝내도 "출근"은 출퇴근 봇이 받음', !last(P).includes('모두 끝낸 상태') && ai === n);
   await say(P, '/mkt 짧은 문구'); chk('/mkt 요청 → 다시 시작하면서 바로 답함', ai === n + 1);
   await say(P, '하나 더'); chk('다시 시작한 봇이 이어서 답함', ai === n + 2);
 

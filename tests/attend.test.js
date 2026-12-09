@@ -114,7 +114,7 @@ const A = mk(), U1 = mk(), U2 = mk(), X = mk(), W = mk(), sl = ms => new Promise
   pg = await W(`/a/${tok}`, null, {}, 'go=1');
   at = (await U1('/api/att')).j;
   st = (await U1('/api/state')).j;
-  chk('사무실 네트워크에서 버튼 → 텔레그램 사람으로 출근 기록 + 기업방·단톡 알림', pg.s === 200 && pg.j.includes('박민호님 출근') && at.today.find(t => t.name === '박민호' && t.kind === 'telegram').in && st.rooms[0].msgs.some(m => m.from === 'attend' && m.text.includes('박민호님 출근')) && sent.some(s => s.to === G && s.text.includes('박민호님 출근')));
+  chk('사무실 네트워크에서 버튼 → 텔레그램 사람으로 출근 기록 + 기업방 알림, 단톡에는 안 알림', pg.s === 200 && pg.j.includes('박민호님 출근') && at.today.find(t => t.name === '박민호' && t.kind === 'telegram').in && st.rooms[0].msgs.some(m => m.from === 'attend' && m.text.includes('박민호님 출근')) && !sent.some(s => s.to === G && s.text.includes('박민호님 출근')));
   chk('쓴 링크는 다시 못 씀', (await W(`/a/${tok}`)).s === 404);
   push(gm(555, '박민호', '/out')); await sl(250);
   const tok2 = sent.filter(s => s.to === 555).pop().text.match(/\/a\/([a-f0-9]{32})/)[1];
